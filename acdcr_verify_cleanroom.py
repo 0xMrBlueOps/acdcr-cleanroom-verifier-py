@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Independent clean-room offline verifier (`acdcr-verify`) for ACDCR v0.1-draft.
+"""Independent clean-room offline verifier (`acdcr-verify`) for ACDCR v0.1-draft+a1.
 
 Implemented strictly from the normative specifications:
   - ACDCR-SPEC-00: Architecture, Dual-Plane Threat Model & V1/V2 Roadmap
-  - ACDCR-SPEC-01: Restricted RFC 8785 JSON Canonicalization Scheme (Restricted-JCS)
+  - ACDCR-SPEC-01 (v0.1-draft+a1 / RFC-0001): Restricted-JCS Profile & Resource Bounds
   - ACDCR-SPEC-02: Evidence Hash Chain, Trust Domains & External Chain-Head Anchor
-  - ACDCR-SPEC-03: `acdcr-verify` Offline Verification CLI Specification
+  - ACDCR-SPEC-03 (v0.1-draft+a1 / RFC-0001): `acdcr-verify` Offline Verification CLI
   - acdcr-evidence-bundle.schema.json (v0.1-draft)
 
-Operates completely offline using only local filesystem inputs.
+Operates completely offline using only local filesystem inputs, bounded `LIMIT + 1`
+file reads, and iterative non-recursive heap-stack JCS parsing and serialization.
 """
 
 from __future__ import annotations
@@ -26,13 +27,23 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 # ---------------------------------------------------------------------------
-# Normative Constants (ACDCR-SPEC-01, ACDCR-SPEC-02, ACDCR-SPEC-03)
+# Normative Constants (ACDCR-SPEC-01 v0.1-draft+a1, ACDCR-SPEC-02, ACDCR-SPEC-03)
 # ---------------------------------------------------------------------------
 
 SPEC_VERSION = "acdcr-spec/v0.1-draft"
 
 MIN_SAFE_INT = -9007199254740991  # -(2^53 - 1)
 MAX_SAFE_INT = 9007199254740991   # +(2^53 - 1)
+
+# RFC-0001 / SPEC-JCS-011..017 Normative Resource Bounds
+MAX_CONTAINER_DEPTH = 64
+MAX_ENCODED_DOC_BYTES = 1_048_576        # 1 MiB
+MAX_ENCODED_NDJSON_BYTES = 67_108_864    # 64 MiB
+MAX_NDJSON_RECORDS = 65_536
+MAX_STRING_UTF8_BYTES = 65_536           # 64 KiB
+MAX_OBJECT_MEMBERS = 1_024
+MAX_ARRAY_ELEMENTS = 4_096
+MAX_TOTAL_NODES = 16_384
 
 EXIT_VALID = 0
 EXIT_CLI_USAGE_ERROR = 2
@@ -95,6 +106,8 @@ CONTAINMENT_RANKS: dict[str, int] = {
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
 SAFE_INT_TOKEN_RE = re.compile(r"^(?:0|-?[1-9][0-9]*)$")
+SAFE_STR_CHUNK_RE = re.compile(r'[^\x00-\x1f"\\]+')
+NEEDS_ESCAPE_OR_SURROGATE_RE = re.compile(r'[\x00-\x1f"\\\ud800-\udfff]')
 NUMBER_STOP_CHARS = frozenset({" ", "\t", "\n", "\r", ",", "]", "}"})
 
 GENESIS_PREV_HASH = "0" * 64
@@ -130,29 +143,256 @@ class VerificationError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# Restricted-JCS Parser & Canonical Serializer (ACDCR-SPEC-01)
+# Iterative Restricted-JCS Parser & Serializer (SPEC-JCS-001..017)
 # ---------------------------------------------------------------------------
 
+_STATE_EXPECT_VALUE = 0
+_STATE_OBJ_EXPECT_KEY = 1
+_STATE_AFTER_VALUE = 2
+
+
+def _scalar_utf8_len(cp: int) -> int:
+    if cp <= 0x7F:
+        return 1
+    if cp <= 0x7FF:
+        return 2
+    if cp <= 0xFFFF:
+        return 3
+    return 4
+
+
 class _RestrictedJCSParser:
-    """Strict recursive-descent parser enforcing SPEC-JCS-001 through SPEC-JCS-006."""
+    """Iterative heap-stack parser enforcing SPEC-JCS-001..006 and SPEC-JCS-011..017."""
 
     def __init__(self, text: str) -> None:
         self._text = text
         self._len = len(text)
         self._pos = 0
+        self._total_nodes = 0
+
+    def _bump_total_nodes(self) -> None:
+        self._total_nodes += 1
+        if self._total_nodes > MAX_TOTAL_NODES:
+            raise VerificationError(
+                EXIT_JCS_ERROR,
+                f"Document exceeds MAX_TOTAL_NODES ({MAX_TOTAL_NODES})",
+            )
 
     def parse(self) -> Any:
         self._skip_ws()
         if self._pos >= self._len:
             raise VerificationError(EXIT_JCS_ERROR, "Empty JSON input")
-        value = self._parse_value(depth=0)
+
+        # Explicit heap-allocated container frame stack (bounded to <= MAX_CONTAINER_DEPTH):
+        #   Array frame:  ["ARR", list_obj]
+        #   Object frame: ["OBJ", dict_obj, pending_key_or_none]
+        stack: list[list[Any]] = []
+        state = _STATE_EXPECT_VALUE
+        completed_value: Any = None
+
+        while True:
+            if state == _STATE_EXPECT_VALUE:
+                self._skip_ws()
+                if self._pos >= self._len:
+                    raise VerificationError(EXIT_JCS_ERROR, "Unexpected end of JSON input")
+
+                ch = self._text[self._pos]
+                if ch == "{":
+                    # SPEC-JCS-011: Entering '{' increments active container nesting depth by 1
+                    if len(stack) >= MAX_CONTAINER_DEPTH:
+                        raise VerificationError(
+                            EXIT_JCS_ERROR,
+                            f"Container nesting depth exceeds MAX_CONTAINER_DEPTH ({MAX_CONTAINER_DEPTH})",
+                        )
+                    # SPEC-JCS-016: Object counts as 1 value node
+                    self._bump_total_nodes()
+                    self._pos += 1  # consume '{'
+                    self._skip_ws()
+                    if self._pos < self._len and self._text[self._pos] == "}":
+                        self._pos += 1
+                        completed_value = {}
+                        state = _STATE_AFTER_VALUE
+                    else:
+                        stack.append(["OBJ", {}, None])
+                        state = _STATE_OBJ_EXPECT_KEY
+
+                elif ch == "[":
+                    # SPEC-JCS-011: Entering '[' increments active container nesting depth by 1
+                    if len(stack) >= MAX_CONTAINER_DEPTH:
+                        raise VerificationError(
+                            EXIT_JCS_ERROR,
+                            f"Container nesting depth exceeds MAX_CONTAINER_DEPTH ({MAX_CONTAINER_DEPTH})",
+                        )
+                    # SPEC-JCS-016: Array counts as 1 value node
+                    self._bump_total_nodes()
+                    self._pos += 1  # consume '['
+                    self._skip_ws()
+                    if self._pos < self._len and self._text[self._pos] == "]":
+                        self._pos += 1
+                        completed_value = []
+                        state = _STATE_AFTER_VALUE
+                    else:
+                        stack.append(["ARR", []])
+                        state = _STATE_EXPECT_VALUE
+
+                elif ch == '"':
+                    self._bump_total_nodes()
+                    completed_value = self._parse_string()
+                    state = _STATE_AFTER_VALUE
+
+                elif ch == "t":
+                    if self._text.startswith("true", self._pos):
+                        self._bump_total_nodes()
+                        self._pos += 4
+                        completed_value = True
+                        state = _STATE_AFTER_VALUE
+                    else:
+                        raise VerificationError(
+                            EXIT_JCS_ERROR,
+                            f"Invalid token at offset {self._pos}",
+                        )
+
+                elif ch == "f":
+                    if self._text.startswith("false", self._pos):
+                        self._bump_total_nodes()
+                        self._pos += 5
+                        completed_value = False
+                        state = _STATE_AFTER_VALUE
+                    else:
+                        raise VerificationError(
+                            EXIT_JCS_ERROR,
+                            f"Invalid token at offset {self._pos}",
+                        )
+
+                elif ch == "n":
+                    if self._text.startswith("null", self._pos):
+                        self._bump_total_nodes()
+                        self._pos += 4
+                        completed_value = None
+                        state = _STATE_AFTER_VALUE
+                    else:
+                        raise VerificationError(
+                            EXIT_JCS_ERROR,
+                            f"Invalid token at offset {self._pos}",
+                        )
+
+                elif ch == "-" or ("0" <= ch <= "9") or ch in ("+", ".", "N", "I"):
+                    self._bump_total_nodes()
+                    completed_value = self._parse_number()
+                    state = _STATE_AFTER_VALUE
+
+                else:
+                    raise VerificationError(
+                        EXIT_JCS_ERROR,
+                        f"Unexpected character {ch!r} at offset {self._pos}",
+                    )
+
+            elif state == _STATE_OBJ_EXPECT_KEY:
+                frame = stack[-1]
+                dict_obj: dict[str, Any] = frame[1]
+                self._skip_ws()
+                if self._pos >= self._len or self._text[self._pos] != '"':
+                    raise VerificationError(
+                        EXIT_JCS_ERROR,
+                        f"Expected string key in object at offset {self._pos}",
+                    )
+                # SPEC-JCS-014: Bounded Object Member Count (<= 1,024 direct members)
+                if len(dict_obj) >= MAX_OBJECT_MEMBERS:
+                    raise VerificationError(
+                        EXIT_JCS_ERROR,
+                        f"Object exceeds MAX_OBJECT_MEMBERS ({MAX_OBJECT_MEMBERS})",
+                    )
+                # SPEC-JCS-016: Object member keys are structural labels and do NOT increment total_nodes
+                key = self._parse_string()
+                # SPEC-JCS-006: Strict Duplicate Object Key Rejection
+                if key in dict_obj:
+                    raise VerificationError(
+                        EXIT_JCS_ERROR,
+                        f"Duplicate JSON object key {key!r}",
+                    )
+
+                self._skip_ws()
+                if self._pos >= self._len or self._text[self._pos] != ":":
+                    raise VerificationError(
+                        EXIT_JCS_ERROR,
+                        f"Expected ':' after object key at offset {self._pos}",
+                    )
+                self._pos += 1  # consume ':'
+                frame[2] = key
+                state = _STATE_EXPECT_VALUE
+
+            else:  # _STATE_AFTER_VALUE
+                if not stack:
+                    break
+                frame = stack[-1]
+                kind = frame[0]
+                if kind == "ARR":
+                    arr_obj: list[Any] = frame[1]
+                    if len(arr_obj) >= MAX_ARRAY_ELEMENTS:
+                        raise VerificationError(
+                            EXIT_JCS_ERROR,
+                            f"Array exceeds MAX_ARRAY_ELEMENTS ({MAX_ARRAY_ELEMENTS})",
+                        )
+                    arr_obj.append(completed_value)
+                    self._skip_ws()
+                    if self._pos >= self._len:
+                        raise VerificationError(EXIT_JCS_ERROR, "Unterminated JSON array")
+                    sep = self._text[self._pos]
+                    if sep == "]":
+                        self._pos += 1
+                        stack.pop()
+                        completed_value = arr_obj
+                        # remain in _STATE_AFTER_VALUE to unwind enclosing frame
+                    elif sep == ",":
+                        # SPEC-JCS-015: Reject immediately if ',' would start element 4,097
+                        if len(arr_obj) >= MAX_ARRAY_ELEMENTS:
+                            raise VerificationError(
+                                EXIT_JCS_ERROR,
+                                f"Array exceeds MAX_ARRAY_ELEMENTS ({MAX_ARRAY_ELEMENTS})",
+                            )
+                        self._pos += 1
+                        state = _STATE_EXPECT_VALUE
+                    else:
+                        raise VerificationError(
+                            EXIT_JCS_ERROR,
+                            f"Expected ',' or ']' in array at offset {self._pos}",
+                        )
+                else:  # "OBJ"
+                    obj_map: dict[str, Any] = frame[1]
+                    pending_key: str = frame[2]
+                    obj_map[pending_key] = completed_value
+                    frame[2] = None
+                    self._skip_ws()
+                    if self._pos >= self._len:
+                        raise VerificationError(EXIT_JCS_ERROR, "Unterminated JSON object")
+                    sep = self._text[self._pos]
+                    if sep == "}":
+                        self._pos += 1
+                        stack.pop()
+                        completed_value = obj_map
+                        # remain in _STATE_AFTER_VALUE to unwind enclosing frame
+                    elif sep == ",":
+                        # SPEC-JCS-014: Reject immediately if ',' would start member 1,025
+                        if len(obj_map) >= MAX_OBJECT_MEMBERS:
+                            raise VerificationError(
+                                EXIT_JCS_ERROR,
+                                f"Object exceeds MAX_OBJECT_MEMBERS ({MAX_OBJECT_MEMBERS})",
+                            )
+                        self._pos += 1
+                        state = _STATE_OBJ_EXPECT_KEY
+                    else:
+                        raise VerificationError(
+                            EXIT_JCS_ERROR,
+                            f"Expected ',' or '}}' in object at offset {self._pos}",
+                        )
+
         self._skip_ws()
         if self._pos != self._len:
             raise VerificationError(
                 EXIT_JCS_ERROR,
                 f"Trailing characters after JSON root value at offset {self._pos}",
             )
-        return value
+        return completed_value
 
     def _skip_ws(self) -> None:
         text = self._text
@@ -162,161 +402,74 @@ class _RestrictedJCSParser:
             pos += 1
         self._pos = pos
 
-    def _parse_value(self, depth: int) -> Any:
-        if depth > 64:
-            raise VerificationError(EXIT_JCS_ERROR, "Maximum JSON nesting depth (64) exceeded (SPEC-JCS-011)")
-        if self._pos >= self._len:
-            raise VerificationError(EXIT_JCS_ERROR, "Unexpected end of JSON input")
-
-        ch = self._text[self._pos]
-        if ch == "{":
-            return self._parse_object(depth + 1)
-        if ch == "[":
-            return self._parse_array(depth + 1)
-        if ch == '"':
-            return self._parse_string()
-        if ch == "t":
-            if self._text.startswith("true", self._pos):
-                self._pos += 4
-                return True
-            raise VerificationError(EXIT_JCS_ERROR, f"Invalid token at offset {self._pos}")
-        if ch == "f":
-            if self._text.startswith("false", self._pos):
-                self._pos += 5
-                return False
-            raise VerificationError(EXIT_JCS_ERROR, f"Invalid token at offset {self._pos}")
-        if ch == "n":
-            if self._text.startswith("null", self._pos):
-                self._pos += 4
-                return None
-            raise VerificationError(EXIT_JCS_ERROR, f"Invalid token at offset {self._pos}")
-        if ch == "-" or ("0" <= ch <= "9") or ch in ("+", ".", "N", "I"):
-            return self._parse_number()
-
-        raise VerificationError(
-            EXIT_JCS_ERROR,
-            f"Unexpected character {ch!r} at offset {self._pos}",
-        )
-
-    def _parse_object(self, depth: int) -> dict[str, Any]:
-        if depth > 64:
-            raise VerificationError(EXIT_JCS_ERROR, "Maximum JSON nesting depth (64) exceeded (SPEC-JCS-011)")
-        self._pos += 1  # consume '{'
-        self._skip_ws()
-        obj: dict[str, Any] = {}
-        if self._pos < self._len and self._text[self._pos] == "}":
-            self._pos += 1
-            return obj
-
-        while True:
-            self._skip_ws()
-            if self._pos >= self._len or self._text[self._pos] != '"':
-                raise VerificationError(
-                    EXIT_JCS_ERROR,
-                    f"Expected string key in object at offset {self._pos}",
-                )
-            key = self._parse_string()
-            # SPEC-JCS-006: Strict Duplicate Object Key Rejection
-            if key in obj:
-                raise VerificationError(
-                    EXIT_JCS_ERROR,
-                    f"Duplicate JSON object key {key!r}",
-                )
-
-            self._skip_ws()
-            if self._pos >= self._len or self._text[self._pos] != ":":
-                raise VerificationError(
-                    EXIT_JCS_ERROR,
-                    f"Expected ':' after object key at offset {self._pos}",
-                )
-            self._pos += 1  # consume ':'
-
-            self._skip_ws()
-            val = self._parse_value(depth)
-            obj[key] = val
-
-            self._skip_ws()
-            if self._pos >= self._len:
-                raise VerificationError(EXIT_JCS_ERROR, "Unterminated JSON object")
-            sep = self._text[self._pos]
-            if sep == "}":
-                self._pos += 1
-                return obj
-            if sep == ",":
-                self._pos += 1
-                continue
-            raise VerificationError(
-                EXIT_JCS_ERROR,
-                f"Expected ',' or '}}' in object at offset {self._pos}",
-            )
-
-    def _parse_array(self, depth: int) -> list[Any]:
-        if depth > 64:
-            raise VerificationError(EXIT_JCS_ERROR, "Maximum JSON nesting depth (64) exceeded (SPEC-JCS-011)")
-        self._pos += 1  # consume '['
-        self._skip_ws()
-        arr: list[Any] = []
-        if self._pos < self._len and self._text[self._pos] == "]":
-            self._pos += 1
-            return arr
-
-        while True:
-            self._skip_ws()
-            arr.append(self._parse_value(depth))
-            self._skip_ws()
-            if self._pos >= self._len:
-                raise VerificationError(EXIT_JCS_ERROR, "Unterminated JSON array")
-            sep = self._text[self._pos]
-            if sep == "]":
-                self._pos += 1
-                return arr
-            if sep == ",":
-                self._pos += 1
-                continue
-            raise VerificationError(
-                EXIT_JCS_ERROR,
-                f"Expected ',' or ']' in array at offset {self._pos}",
-            )
-
     def _parse_string(self) -> str:
         self._pos += 1  # consume opening '"'
         text = self._text
         n = self._len
         chars: list[str] = []
+        utf8_bytes = 0
 
         while self._pos < n:
+            # Bounded chunk scan for unescaped characters >= 0x20, capped so we never scan
+            # beyond the remaining MAX_STRING_UTF8_BYTES + 1 character budget (SPEC-JCS-013)
+            max_chars_ahead = (MAX_STRING_UTF8_BYTES - utf8_bytes) + 1
+            chunk_end_limit = min(n, self._pos + max_chars_ahead)
+            m = SAFE_STR_CHUNK_RE.match(text, self._pos, chunk_end_limit)
+            if m is not None:
+                chunk = m.group(0)
+                chunk_bytes = len(chunk) if chunk.isascii() else len(chunk.encode("utf-8"))
+                utf8_bytes += chunk_bytes
+                if utf8_bytes > MAX_STRING_UTF8_BYTES:
+                    raise VerificationError(
+                        EXIT_JCS_ERROR,
+                        f"Decoded string/key exceeds MAX_STRING_UTF8_BYTES ({MAX_STRING_UTF8_BYTES})",
+                    )
+                chars.append(chunk)
+                self._pos = m.end()
+                if self._pos >= n:
+                    break
+
             ch = text[self._pos]
             self._pos += 1
             if ch == '"':
                 decoded = "".join(chars)
                 # SPEC-JCS-005: Mandatory Unicode NFC Normalization (Reject-on-Deviation)
-                if unicodedata.normalize("NFC", decoded) != decoded:
+                if not decoded.isascii() and unicodedata.normalize("NFC", decoded) != decoded:
                     raise VerificationError(
                         EXIT_JCS_ERROR,
                         "Non-NFC Unicode string or key encountered",
                     )
                 return decoded
+
             if ch == "\\":
                 if self._pos >= n:
                     raise VerificationError(EXIT_JCS_ERROR, "Unterminated string escape")
                 esc = text[self._pos]
                 self._pos += 1
                 if esc == '"':
-                    chars.append('"')
+                    scalar_ch = '"'
+                    scalar_bytes = 1
                 elif esc == "\\":
-                    chars.append("\\")
+                    scalar_ch = "\\"
+                    scalar_bytes = 1
                 elif esc == "/":
-                    chars.append("/")
+                    scalar_ch = "/"
+                    scalar_bytes = 1
                 elif esc == "b":
-                    chars.append("\x08")
+                    scalar_ch = "\x08"
+                    scalar_bytes = 1
                 elif esc == "f":
-                    chars.append("\x0c")
+                    scalar_ch = "\x0c"
+                    scalar_bytes = 1
                 elif esc == "n":
-                    chars.append("\x0a")
+                    scalar_ch = "\x0a"
+                    scalar_bytes = 1
                 elif esc == "r":
-                    chars.append("\x0d")
+                    scalar_ch = "\x0d"
+                    scalar_bytes = 1
                 elif esc == "t":
-                    chars.append("\x09")
+                    scalar_ch = "\x09"
+                    scalar_bytes = 1
                 elif esc == "u":
                     code = self._read_hex4()
                     # SPEC-JCS-001: Reject lone UTF-16 surrogates; decode valid pairs
@@ -334,24 +487,40 @@ class _RestrictedJCSParser:
                                 f"Invalid low surrogate U+{low:04X} following U+{code:04X}",
                             )
                         scalar = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
-                        chars.append(chr(scalar))
+                        scalar_ch = chr(scalar)
+                        scalar_bytes = 4
                     elif 0xDC00 <= code <= 0xDFFF:
                         raise VerificationError(
                             EXIT_JCS_ERROR,
                             f"Unpaired low UTF-16 surrogate U+{code:04X}",
                         )
                     else:
-                        chars.append(chr(code))
+                        scalar_ch = chr(code)
+                        scalar_bytes = _scalar_utf8_len(code)
                 else:
                     raise VerificationError(
                         EXIT_JCS_ERROR,
                         f"Invalid JSON escape sequence '\\{esc}'",
                     )
+
+                utf8_bytes += scalar_bytes
+                if utf8_bytes > MAX_STRING_UTF8_BYTES:
+                    raise VerificationError(
+                        EXIT_JCS_ERROR,
+                        f"Decoded string/key exceeds MAX_STRING_UTF8_BYTES ({MAX_STRING_UTF8_BYTES})",
+                    )
+                chars.append(scalar_ch)
             else:
                 if ord(ch) < 0x20:
                     raise VerificationError(
                         EXIT_JCS_ERROR,
                         f"Unescaped control character U+{ord(ch):04X} in string",
+                    )
+                utf8_bytes += _scalar_utf8_len(ord(ch))
+                if utf8_bytes > MAX_STRING_UTF8_BYTES:
+                    raise VerificationError(
+                        EXIT_JCS_ERROR,
+                        f"Decoded string/key exceeds MAX_STRING_UTF8_BYTES ({MAX_STRING_UTF8_BYTES})",
                     )
                 chars.append(ch)
 
@@ -395,10 +564,37 @@ class _RestrictedJCSParser:
         return val
 
 
-def jcs_escape_string(s: str) -> str:
-    """Serialize a Python NFC string per SPEC-JCS-008."""
+def _validate_and_measure_string(s: str) -> None:
+    """Enforce SPEC-JCS-013 (<= 65,536 UTF-8 bytes) and SPEC-JCS-005 (NFC) prior to sorting/escaping."""
+    # Check UTF-8 length before running NFC/UTF-16 passes (protecting against surrogates via try/except)
+    if s.isascii():
+        if len(s) > MAX_STRING_UTF8_BYTES:
+            raise VerificationError(
+                EXIT_JCS_ERROR,
+                f"String/key exceeds MAX_STRING_UTF8_BYTES ({MAX_STRING_UTF8_BYTES})",
+            )
+        return
+
+    try:
+        utf8_len = len(s.encode("utf-8", errors="strict"))
+    except UnicodeEncodeError as exc:
+        raise VerificationError(EXIT_JCS_ERROR, "Lone surrogate cannot be serialized") from exc
+
+    if utf8_len > MAX_STRING_UTF8_BYTES:
+        raise VerificationError(
+            EXIT_JCS_ERROR,
+            f"String/key exceeds MAX_STRING_UTF8_BYTES ({MAX_STRING_UTF8_BYTES})",
+        )
     if unicodedata.normalize("NFC", s) != s:
         raise VerificationError(EXIT_JCS_ERROR, "Cannot serialize non-NFC string")
+
+
+def jcs_escape_string(s: str) -> str:
+    """Serialize a Python NFC string per SPEC-JCS-008 & SPEC-JCS-013."""
+    _validate_and_measure_string(s)
+    if NEEDS_ESCAPE_OR_SURROGATE_RE.search(s) is None:
+        return f'"{s}"'
+
     out: list[str] = ['"']
     for ch in s:
         cp = ord(ch)
@@ -432,44 +628,143 @@ def jcs_utf16_sort_key(key: str) -> bytes:
 
 
 def _jcs_serialize_str(value: Any) -> str:
-    """Serialize a Restricted-JCS value to canonical JSON text (SPEC-JCS-002..009)."""
-    if value is None:
-        return "null"
-    if value is True:
-        return "true"
-    if value is False:
-        return "false"
-    if isinstance(value, int):
-        if value < MIN_SAFE_INT or value > MAX_SAFE_INT:
+    """Iteratively serialize a Restricted-JCS value to canonical JSON text (SPEC-JCS-002..017).
+
+    Uses an explicit heap-allocated cursor stack bounded to <= MAX_CONTAINER_DEPTH (64),
+    consuming O(1) Python call-stack frames regardless of nesting depth.
+    """
+    out: list[str] = []
+    frames: list[list[Any]] = []
+    total_nodes = 0
+
+    def _emit_or_push(val: Any) -> None:
+        nonlocal total_nodes
+        total_nodes += 1
+        if total_nodes > MAX_TOTAL_NODES:
             raise VerificationError(
                 EXIT_JCS_ERROR,
-                f"Integer {value} outside Restricted-JCS safe bounds",
+                f"Document exceeds MAX_TOTAL_NODES ({MAX_TOTAL_NODES})",
             )
-        return str(value)
-    if isinstance(value, str):
-        return jcs_escape_string(value)
-    if isinstance(value, list):
-        return "[" + ",".join(_jcs_serialize_str(item) for item in value) + "]"
-    if isinstance(value, dict):
-        sorted_items = sorted(value.items(), key=lambda kv: jcs_utf16_sort_key(kv[0]))
-        members = [
-            f"{jcs_escape_string(k)}:{_jcs_serialize_str(v)}"
-            for k, v in sorted_items
-        ]
-        return "{" + ",".join(members) + "}"
-    raise VerificationError(
-        EXIT_JCS_ERROR,
-        f"Unsupported data type {type(value).__name__} in Restricted-JCS",
-    )
+
+        if val is None:
+            out.append("null")
+            return
+        if val is True:
+            out.append("true")
+            return
+        if val is False:
+            out.append("false")
+            return
+        if isinstance(val, int):
+            if val < MIN_SAFE_INT or val > MAX_SAFE_INT:
+                raise VerificationError(
+                    EXIT_JCS_ERROR,
+                    f"Integer {val} outside Restricted-JCS safe bounds",
+                )
+            out.append(str(val))
+            return
+        if isinstance(val, str):
+            out.append(jcs_escape_string(val))
+            return
+        if isinstance(val, list):
+            if len(frames) >= MAX_CONTAINER_DEPTH:
+                raise VerificationError(
+                    EXIT_JCS_ERROR,
+                    f"Container nesting depth exceeds MAX_CONTAINER_DEPTH ({MAX_CONTAINER_DEPTH})",
+                )
+            if len(val) > MAX_ARRAY_ELEMENTS:
+                raise VerificationError(
+                    EXIT_JCS_ERROR,
+                    f"Array exceeds MAX_ARRAY_ELEMENTS ({MAX_ARRAY_ELEMENTS})",
+                )
+            if len(val) == 0:
+                out.append("[]")
+                return
+            out.append("[")
+            frames.append(["ARR", val, 0])
+            return
+        if isinstance(val, dict):
+            if len(frames) >= MAX_CONTAINER_DEPTH:
+                raise VerificationError(
+                    EXIT_JCS_ERROR,
+                    f"Container nesting depth exceeds MAX_CONTAINER_DEPTH ({MAX_CONTAINER_DEPTH})",
+                )
+            if len(val) > MAX_OBJECT_MEMBERS:
+                raise VerificationError(
+                    EXIT_JCS_ERROR,
+                    f"Object exceeds MAX_OBJECT_MEMBERS ({MAX_OBJECT_MEMBERS})",
+                )
+            if len(val) == 0:
+                out.append("{}")
+                return
+            for k in val.keys():
+                if not isinstance(k, str):
+                    raise VerificationError(
+                        EXIT_JCS_ERROR,
+                        f"Object key must be str, got {type(k).__name__}",
+                    )
+                _validate_and_measure_string(k)
+            sorted_items = sorted(val.items(), key=lambda kv: jcs_utf16_sort_key(kv[0]))
+            out.append("{")
+            frames.append(["OBJ", sorted_items, 0])
+            return
+
+        raise VerificationError(
+            EXIT_JCS_ERROR,
+            f"Unsupported data type {type(val).__name__} in Restricted-JCS",
+        )
+
+    _emit_or_push(value)
+    while frames:
+        top = frames[-1]
+        kind = top[0]
+        items = top[1]
+        idx: int = top[2]
+        if kind == "ARR":
+            if idx >= len(items):
+                out.append("]")
+                frames.pop()
+            else:
+                if idx > 0:
+                    out.append(",")
+                top[2] = idx + 1
+                _emit_or_push(items[idx])
+        else:  # "OBJ"
+            if idx >= len(items):
+                out.append("}")
+                frames.pop()
+            else:
+                if idx > 0:
+                    out.append(",")
+                k, v = items[idx]
+                top[2] = idx + 1
+                out.append(jcs_escape_string(k))
+                out.append(":")
+                _emit_or_push(v)
+
+    return "".join(out)
 
 
 def jcs_serialize(value: Any) -> bytes:
-    """Serialize a Restricted-JCS value to canonical UTF-8 bytes."""
-    return _jcs_serialize_str(value).encode("utf-8")
+    """Serialize a Restricted-JCS value to canonical UTF-8 bytes (enforcing SPEC-JCS-011..017)."""
+    encoded = _jcs_serialize_str(value).encode("utf-8")
+    if len(encoded) > MAX_ENCODED_DOC_BYTES:
+        raise VerificationError(
+            EXIT_JCS_ERROR,
+            f"Serialized document exceeds MAX_ENCODED_DOC_BYTES ({MAX_ENCODED_DOC_BYTES})",
+        )
+    return encoded
 
 
 def parse_and_verify_wire_jcs_bytes(raw_bytes: bytes, label: str) -> Any:
-    """Parse a standalone .jcs.json byte buffer and enforce SPEC-JCS-001..010."""
+    """Parse a standalone .jcs.json byte buffer and enforce SPEC-JCS-001..017."""
+    # SPEC-JCS-012(1): Enforce raw encoded byte limit prior to stripping optional trailing LF
+    if len(raw_bytes) > MAX_ENCODED_DOC_BYTES:
+        raise VerificationError(
+            EXIT_JCS_ERROR,
+            f"{label}: Raw byte length exceeds MAX_ENCODED_DOC_BYTES ({MAX_ENCODED_DOC_BYTES})",
+        )
+
     # SPEC-JCS-001: Reject UTF-8 BOM
     if raw_bytes.startswith(b"\xef\xbb\xbf"):
         raise VerificationError(EXIT_JCS_ERROR, f"{label}: UTF-8 BOM is prohibited")
@@ -496,11 +791,18 @@ def parse_and_verify_wire_jcs_bytes(raw_bytes: bytes, label: str) -> Any:
 
 
 def parse_and_verify_wire_ndjson_bytes(raw_bytes: bytes, label: str) -> list[Any]:
-    """Parse events.jcs.ndjson and enforce SPEC-JCS-001..010.
+    """Parse events.jcs.ndjson and enforce SPEC-JCS-001..017.
 
-    Note per ACDCR-SPEC-03 Phase C/D: a 0-byte file (0 records) yields []
+    Note per SPEC-JCS-010(2) & ACDCR-SPEC-03 Phase C/D: a 0-byte file (0 records) yields []
     in Phase B so that empty event logs are deterministically rejected in Phase D (Exit 12).
     """
+    # SPEC-JCS-012(2): Stream byte cap (64 MiB) prior to UTF-8 decoding
+    if len(raw_bytes) > MAX_ENCODED_NDJSON_BYTES:
+        raise VerificationError(
+            EXIT_JCS_ERROR,
+            f"{label}: Stream exceeds MAX_ENCODED_NDJSON_BYTES ({MAX_ENCODED_NDJSON_BYTES})",
+        )
+
     if raw_bytes.startswith(b"\xef\xbb\xbf"):
         raise VerificationError(EXIT_JCS_ERROR, f"{label}: UTF-8 BOM is prohibited")
 
@@ -519,29 +821,70 @@ def parse_and_verify_wire_ndjson_bytes(raw_bytes: bytes, label: str) -> list[Any
     else:
         body = raw_bytes
 
-    raw_lines = body.split(b"\n")
     records: list[Any] = []
-    for idx, line_bytes in enumerate(raw_lines):
+    pos = 0
+    body_len = len(body)
+    line_num = 0
+
+    while pos <= body_len:
+        line_num += 1
+        # SPEC-JCS-012(2): Bounded record count (<= 65,536) checked incrementally
+        if line_num > MAX_NDJSON_RECORDS:
+            raise VerificationError(
+                EXIT_JCS_ERROR,
+                f"{label}: Record count exceeds MAX_NDJSON_RECORDS ({MAX_NDJSON_RECORDS})",
+            )
+
+        nl_idx = body.find(b"\n", pos)
+        if nl_idx == -1:
+            line_bytes = body[pos:]
+            next_pos = body_len + 1
+        else:
+            line_bytes = body[pos:nl_idx]
+            next_pos = nl_idx + 1
+
         if len(line_bytes) == 0:
             raise VerificationError(
                 EXIT_JCS_ERROR,
-                f"{label}: Empty line at line {idx + 1}",
+                f"{label}: Empty line at line {line_num}",
             )
+
+        # SPEC-JCS-012(2): Per-line encoded byte bound (<= 1,048,576 excluding terminating LF)
+        if len(line_bytes) > MAX_ENCODED_DOC_BYTES:
+            raise VerificationError(
+                EXIT_JCS_ERROR,
+                f"{label}: Line {line_num} exceeds MAX_ENCODED_DOC_BYTES ({MAX_ENCODED_DOC_BYTES})",
+            )
+
         try:
             line_text = line_bytes.decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             raise VerificationError(
                 EXIT_JCS_ERROR,
-                f"{label}: Invalid UTF-8 at line {idx + 1} ({exc})",
+                f"{label}: Invalid UTF-8 at line {line_num} ({exc})",
             ) from exc
 
         parsed = _RestrictedJCSParser(line_text).parse()
         if line_bytes != jcs_serialize(parsed):
             raise VerificationError(
                 EXIT_JCS_ERROR,
-                f"{label}: Line {idx + 1} violates Restricted-JCS wire canonicality",
+                f"{label}: Line {line_num} violates Restricted-JCS wire canonicality",
             )
         records.append(parsed)
+
+        if nl_idx == body_len - 1:
+            # Trailing empty slice after an internal '\n' at end of stripped body (i.e. '\n\n')
+            if line_num + 1 > MAX_NDJSON_RECORDS:
+                raise VerificationError(
+                    EXIT_JCS_ERROR,
+                    f"{label}: Empty line at line {line_num + 1}",
+                )
+            raise VerificationError(
+                EXIT_JCS_ERROR,
+                f"{label}: Empty line at line {line_num + 1}",
+            )
+
+        pos = next_pos
 
     return records
 
@@ -564,7 +907,6 @@ def _ed25519_decompress(enc: bytes) -> _ExtPoint | None:
 
     u = (y * y - 1) % _ED25519_P
     v = (_ED25519_D * y * y + 1) % _ED25519_P
-    # Candidate root x = u * v^3 * (u * v^7)^((p - 5) // 8) mod p
     v3 = pow(v, 3, _ED25519_P)
     v7 = (v3 * v3 * v) % _ED25519_P
     x = (u * v3 * pow((u * v7) % _ED25519_P, (_ED25519_P - 5) // 8, _ED25519_P)) % _ED25519_P
@@ -704,14 +1046,12 @@ def verify_ed25519_strict(key: ValidatedPublicKey, sig_hex: str, message: bytes,
     r_bytes = sig_bytes[:32]
     s_scalar = int.from_bytes(sig_bytes[32:], "little")
 
-    # SPEC-SIG-002(1): 0 <= S < L
     if s_scalar >= _ED25519_L:
         raise VerificationError(
             EXIT_SIGNATURE_OR_DOMAIN_ERROR,
             f"{context}: Non-canonical Ed25519 signature scalar S >= L",
         )
 
-    # SPEC-SIG-002(2): Canonical R decompression & non-small-order R check
     r_pt = _ed25519_decompress(r_bytes)
     if r_pt is None:
         raise VerificationError(
@@ -724,7 +1064,6 @@ def verify_ed25519_strict(key: ValidatedPublicKey, sig_hex: str, message: bytes,
             f"{context}: Small-order (torsion-8) Ed25519 R point rejected",
         )
 
-    # Strict cofactorless RFC 8032 / ed25519-dalek verify_strict check: [S]B == R + [k]A
     k_int = int.from_bytes(hashlib.sha512(r_bytes + key.pub_bytes + message).digest(), "little")
     lhs = _ed25519_scalar_mul(s_scalar, _ED25519_BASE)
     rhs = _ed25519_point_add(r_pt, _ed25519_scalar_mul(k_int, key.ext_point))
@@ -734,7 +1073,6 @@ def verify_ed25519_strict(key: ValidatedPublicKey, sig_hex: str, message: bytes,
             f"{context}: Ed25519 signature verification failed",
         )
 
-    # Cross-check with OpenSSL / cryptography Ed25519PublicKey.verify
     try:
         key.crypto_pk.verify(sig_bytes, message)
     except InvalidSignature as exc:
@@ -841,7 +1179,6 @@ def validate_phase_c(
     attestation_raw: Any | None,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any], dict[str, Any] | None, bool]:
     """Execute Phase C — Schema, Type & Security Invariant Validation (Exit 11)."""
-    # 1. TrustStore & TrustKey custody invariants (SPEC-SIG-003, SPEC-CHAIN-001)
     trust_store = _require_object(trust_store_raw, "trust_store", {"spec_version", "keys"})
     _require_spec_version(trust_store, "trust_store")
     keys_val = trust_store["keys"]
@@ -879,7 +1216,6 @@ def validate_phase_c(
                 f"recovery_verifier key {kid!r} must have off_host_sealed == true",
             )
 
-    # 2. Manifest schema (SPEC-CHAIN-001)
     manifest = _require_object(
         manifest_raw,
         "manifest",
@@ -891,8 +1227,6 @@ def validate_phase_c(
     _require_non_empty_str(manifest["agent_id"], "manifest.agent_id")
     _require_safe_int(manifest["created_at_unix_ms"], "manifest.created_at_unix_ms", minimum=0)
 
-    # 3. EvidenceRecords & SPEC-CHAIN-006 payload invariants
-    # Note: empty events_raw (len == 0) passes Phase C and is evaluated in Phase D (Exit 12).
     events: list[dict[str, Any]] = []
     current_containment_state: str | None = None
     saw_recovery_att_in_torn_down = False
@@ -917,8 +1251,6 @@ def validate_phase_c(
         rec = _require_object(rec_raw, r_label, record_exact_keys)
         _require_spec_version(rec, r_label)
         _require_non_empty_str(rec["run_id"], f"{r_label}.run_id")
-        # seq is checked as a safe integer in Phase C; monotonic 0..N-1 (including negative seq)
-        # is evaluated in Phase D (Exit 12) per SPEC-CHAIN-002 & ACDCR-SPEC-03.
         rec_seq = _require_safe_int(rec["seq"], f"{r_label}.seq")
         _require_safe_int(rec["timestamp_unix_ms"], f"{r_label}.timestamp_unix_ms", minimum=0)
         _require_trust_domain(rec["trust_domain"], f"{r_label}.trust_domain")
@@ -936,7 +1268,6 @@ def validate_phase_c(
         _require_non_empty_str(rec["signer_key_id"], f"{r_label}.signer_key_id")
         _require_hex128(rec["signature"], f"{r_label}.signature")
 
-        # SPEC-CHAIN-006 payload security invariants
         if ev_type == "DETECTION_VERDICT":
             for req_k in (
                 "source_channel",
@@ -962,7 +1293,6 @@ def validate_phase_c(
                     EXIT_SCHEMA_ERROR,
                     f"{r_label}.payload.verdict: Invalid verdict {verdict!r}",
                 )
-            # Tightening-Only ML Rule
             if src_ch == "ml" and verdict != "ESCALATE":
                 raise VerificationError(
                     EXIT_SCHEMA_ERROR,
@@ -1017,7 +1347,6 @@ def validate_phase_c(
                         f"{r_label}.payload: Discontinuous transition from_state {from_st!r} != current state {current_containment_state!r}",
                     )
 
-            # Recovery Gate Rule (SPEC-CHAIN-006(2))
             if to_st == "RECOVERED":
                 if current_containment_state != "TORN_DOWN" or not saw_recovery_att_in_torn_down:
                     raise VerificationError(
@@ -1033,7 +1362,6 @@ def validate_phase_c(
                 saw_recovery_att_in_torn_down = True
 
         elif ev_type == "SHADOW_SINK_EXCHANGE":
-            # SPEC-CHAIN-006(3): Permitted only after SNAPSHOTTED (rank >= 4) and before RECOVERED
             if current_containment_state not in ("SNAPSHOTTED", "TORN_DOWN"):
                 raise VerificationError(
                     EXIT_SCHEMA_ERROR,
@@ -1042,7 +1370,6 @@ def validate_phase_c(
 
         events.append(rec)
 
-    # 4. ChainHeadAnchor schema (SPEC-ANCHOR-001, ACDCR-SPEC-03 Phase C)
     anchor_exact_keys = {
         "spec_version",
         "bundle_id",
@@ -1063,13 +1390,10 @@ def validate_phase_c(
     _require_hex64(anchor["head_record_hash"], "chain_head.head_record_hash")
     _require_hex64(anchor["event_log_sha256"], "chain_head.event_log_sha256")
     _require_safe_int(anchor["anchored_at_unix_ms"], "chain_head.anchored_at_unix_ms", minimum=0)
-    # Per ACDCR-SPEC-03 Phase C: validate membership in the 6 TrustDomain names here (Exit 11);
-    # authorization against the 3 allowed anchor domains is evaluated in Phase E (Exit 13).
     _require_trust_domain(anchor["anchor_trust_domain"], "chain_head.anchor_trust_domain")
     _require_non_empty_str(anchor["signer_key_id"], "chain_head.signer_key_id")
     _require_hex128(anchor["signature"], "chain_head.signature")
 
-    # 5. RecoveryAttestation schema & internal safety invariants (SPEC-REC-001, ACDCR-SPEC-03 Phase C)
     attestation: dict[str, Any] | None = None
     if attestation_raw is not None:
         att_exact_keys = {
@@ -1110,7 +1434,6 @@ def validate_phase_c(
                 "recovery_attestation.first_tainted_seq",
                 minimum=0,
             )
-            # Pre-Taint Baseline Rule (SPEC-REC-001(1))
             if not (baseline_seq < tainted_seq):
                 raise VerificationError(
                     EXIT_SCHEMA_ERROR,
@@ -1143,7 +1466,6 @@ def validate_phase_c(
             minimum=0,
         )
 
-        # Write Reconciliation Rule (SPEC-REC-001(2))
         if unk != 0:
             raise VerificationError(
                 EXIT_SCHEMA_ERROR,
@@ -1155,7 +1477,6 @@ def validate_phase_c(
                 f"recovery_attestation: write_summary.compensated ({comp}) != must_compensate ({must_comp})",
             )
 
-        # Revocation & Gated Re-Entry Rule (SPEC-REC-001(3))
         revoked = _require_bool(att["prior_leases_revoked"], "recovery_attestation.prior_leases_revoked")
         if not revoked:
             raise VerificationError(
@@ -1258,7 +1579,6 @@ def validate_phase_e(
     attestation: dict[str, Any] | None,
 ) -> None:
     """Execute Phase E — Trust-Domain Authorization & Ed25519 Signatures (Exit 13)."""
-    # 1. Validate all public keys in trust_store are valid non-small-order Ed25519 points
     key_map: dict[str, ValidatedPublicKey] = {}
     for k_obj in trust_store["keys"]:
         validated_key = validate_ed25519_public_key(
@@ -1269,7 +1589,6 @@ def validate_phase_e(
         )
         key_map[validated_key.key_id] = validated_key
 
-    # 2. Verify every EvidenceRecord (SPEC-SIG-004, SPEC-CHAIN-005)
     for idx, rec in enumerate(events):
         ev_type = rec["event_type"]
         rec_domain = rec["trust_domain"]
@@ -1301,7 +1620,6 @@ def validate_phase_e(
         )
         verify_ed25519_strict(key, rec["signature"], event_sig_msg, f"events[{idx}]")
 
-    # 3. Verify chain_head.jcs.json (SPEC-ANCHOR-001, SPEC-ANCHOR-003)
     anchor_domain = anchor["anchor_trust_domain"]
     if anchor_domain not in ANCHOR_AUTHORIZED_DOMAINS:
         raise VerificationError(
@@ -1330,7 +1648,6 @@ def validate_phase_e(
     )
     verify_ed25519_strict(anchor_key, anchor["signature"], anchor_sig_msg, "chain_head")
 
-    # 4. Verify recovery_attestation.jcs.json if present (SPEC-REC-001)
     if attestation is not None:
         att_signer_id = attestation["signer_key_id"]
         if att_signer_id not in key_map:
@@ -1362,7 +1679,6 @@ def validate_phase_f(
     saw_recovered_transition: bool,
 ) -> None:
     """Execute Phase F — External Anchor & Recovery Chain-Head Binding (Exit 14)."""
-    # SPEC-ANCHOR-002
     if anchor["bundle_id"] != manifest["bundle_id"]:
         raise VerificationError(
             EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
@@ -1393,15 +1709,12 @@ def validate_phase_f(
             "chain_head.event_log_sha256 does not match SHA-256 of raw events.jcs.ndjson",
         )
 
-    # ACDCR-SPEC-02 §1(4): recovery_attestation.jcs.json is required whenever any record
-    # transitions containment to RECOVERED.
     if saw_recovered_transition and attestation is None:
         raise VerificationError(
             EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
             "Containment transitioned to RECOVERED without an external recovery_attestation.jcs.json",
         )
 
-    # SPEC-REC-001 cross-file bindings
     if attestation is not None:
         if attestation["bundle_id"] != anchor["bundle_id"]:
             raise VerificationError(
@@ -1431,7 +1744,7 @@ def validate_phase_f(
 
 
 # ---------------------------------------------------------------------------
-# CLI Pipeline Orchestration (ACDCR-SPEC-03)
+# CLI Pipeline Orchestration & Bounded File Ingestion (ACDCR-SPEC-03 + RFC-0001)
 # ---------------------------------------------------------------------------
 
 class _CleanRoomArgumentParser(argparse.ArgumentParser):
@@ -1441,21 +1754,37 @@ class _CleanRoomArgumentParser(argparse.ArgumentParser):
         raise VerificationError(EXIT_CLI_USAGE_ERROR, f"CLI argument error: {message}")
 
 
-def _read_file_bytes(path: str, exit_code_on_error: int, label: str) -> bytes:
+def _read_file_bounded(
+    path: str,
+    max_bytes: int,
+    exit_code_on_io_error: int,
+    label: str,
+) -> bytes:
+    """Ingest at most `max_bytes + 1` bytes from `path` (SPEC-JCS-017(2)).
+
+    Raises `exit_code_on_io_error` (2 or 14) in Phase A if missing/unreadable;
+    any oversized payload (`len == max_bytes + 1`) is rejected in Phase B (`Exit 10`).
+    """
     if not os.path.isfile(path):
-        raise VerificationError(exit_code_on_error, f"{label} not found or not a file: {path}")
+        raise VerificationError(
+            exit_code_on_io_error,
+            f"{label} not found or not a file: {path}",
+        )
     try:
         with open(path, "rb") as fh:
-            return fh.read()
+            return fh.read(max_bytes + 1)
     except OSError as exc:
-        raise VerificationError(exit_code_on_error, f"Unable to read {label}: {exc}") from exc
+        raise VerificationError(
+            exit_code_on_io_error,
+            f"Unable to read {label}: {exc}",
+        ) from exc
 
 
 def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
     """Run Phases A through F strictly in normative order and return (exit_code, result_dict)."""
     parser = _CleanRoomArgumentParser(
         prog="acdcr-verify",
-        description="ACDCR v0.1-draft offline evidence bundle verifier",
+        description="ACDCR v0.1-draft+a1 offline evidence bundle verifier",
         allow_abbrev=False,
     )
     parser.add_argument("--bundle", required=True, help="Path to evidence bundle directory")
@@ -1468,6 +1797,8 @@ def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
 
     # -----------------------------------------------------------------------
     # Phase A — CLI Arguments & Required File Presence (Exit 2 / Exit 14)
+    # Bounded `LIMIT + 1` reads prevent unbounded RAM allocation on multi-GB files
+    # while checking existence/openability of all required files prior to Phase B.
     # -----------------------------------------------------------------------
     bundle_dir = args.bundle
     if not os.path.isdir(bundle_dir):
@@ -1479,36 +1810,54 @@ def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
     manifest_path = os.path.join(bundle_dir, "manifest.jcs.json")
     events_path = os.path.join(bundle_dir, "events.jcs.ndjson")
 
-    raw_manifest = _read_file_bytes(manifest_path, EXIT_CLI_USAGE_ERROR, "manifest.jcs.json")
-    raw_events = _read_file_bytes(events_path, EXIT_CLI_USAGE_ERROR, "events.jcs.ndjson")
-    raw_trust_store = _read_file_bytes(args.trust_store, EXIT_CLI_USAGE_ERROR, "trust_store.jcs.json")
+    raw_manifest = _read_file_bounded(
+        manifest_path,
+        MAX_ENCODED_DOC_BYTES,
+        EXIT_CLI_USAGE_ERROR,
+        "manifest.jcs.json",
+    )
+    raw_events = _read_file_bounded(
+        events_path,
+        MAX_ENCODED_NDJSON_BYTES,
+        EXIT_CLI_USAGE_ERROR,
+        "events.jcs.ndjson",
+    )
+    raw_trust_store = _read_file_bounded(
+        args.trust_store,
+        MAX_ENCODED_DOC_BYTES,
+        EXIT_CLI_USAGE_ERROR,
+        "trust_store.jcs.json",
+    )
 
     raw_attestation: bytes | None = None
     if args.attestation is not None:
-        raw_attestation = _read_file_bytes(
+        raw_attestation = _read_file_bounded(
             args.attestation,
+            MAX_ENCODED_DOC_BYTES,
             EXIT_CLI_USAGE_ERROR,
             "recovery_attestation.jcs.json",
         )
     else:
         default_att_path = os.path.join(bundle_dir, "recovery_attestation.jcs.json")
         if os.path.exists(default_att_path):
-            raw_attestation = _read_file_bytes(
+            raw_attestation = _read_file_bounded(
                 default_att_path,
+                MAX_ENCODED_DOC_BYTES,
                 EXIT_CLI_USAGE_ERROR,
                 "recovery_attestation.jcs.json",
             )
 
     anchor_path = args.anchor if args.anchor is not None else os.path.join(bundle_dir, "chain_head.jcs.json")
-    raw_anchor = _read_file_bytes(
+    raw_anchor = _read_file_bounded(
         anchor_path,
+        MAX_ENCODED_DOC_BYTES,
         EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
         "chain_head.jcs.json",
     )
 
     # -----------------------------------------------------------------------
-    # Phase B — Restricted-JCS Parse & Wire-Canonical Verification (Exit 10)
-    # Order: trust_store, manifest, events (line-by-line), chain_head, recovery_attestation
+    # Phase B — Restricted-JCS Parse, Resource Bounds & Wire-Canonicality (Exit 10)
+    # Order: trust_store, manifest, events (stream + line-by-line), chain_head, recovery_attestation
     # -----------------------------------------------------------------------
     trust_store_parsed = parse_and_verify_wire_jcs_bytes(raw_trust_store, "trust_store.jcs.json")
     manifest_parsed = parse_and_verify_wire_jcs_bytes(raw_manifest, "manifest.jcs.json")
@@ -1544,6 +1893,8 @@ def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
 
     # -----------------------------------------------------------------------
     # Phase F — External Anchor & Recovery Chain-Head Binding (Exit 14)
+    # Note: raw_events came from _read_file_bounded(MAX_ENCODED_NDJSON_BYTES + 1) and passed
+    # Phase B (<= MAX_ENCODED_NDJSON_BYTES), so it equals the complete file byte-for-byte.
     # -----------------------------------------------------------------------
     validate_phase_f(manifest, events, raw_events, anchor, attestation, saw_recovered)
 
