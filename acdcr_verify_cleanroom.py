@@ -813,13 +813,16 @@ def parse_and_verify_wire_ndjson_bytes(raw_bytes: bytes, label: str) -> list[Any
     if len(raw_bytes) == 0:
         return []
 
-    # Strip at most one trailing LF following the final record
-    if raw_bytes.endswith(b"\n"):
-        body = raw_bytes[:-1]
-        if len(body) == 0:
-            raise VerificationError(EXIT_JCS_ERROR, f"{label}: Empty line in NDJSON")
-    else:
-        body = raw_bytes
+    # SPEC-JCS-010(2) (RFC-0002): Every record in a non-empty NDJSON stream MUST end with LF (0x0A)
+    if not raw_bytes.endswith(b"\n"):
+        raise VerificationError(
+            EXIT_JCS_ERROR,
+            f"{label}: Non-empty NDJSON stream must terminate with LF (0x0A)",
+        )
+
+    body = raw_bytes[:-1]
+    if len(body) == 0:
+        raise VerificationError(EXIT_JCS_ERROR, f"{label}: Empty line in NDJSON")
 
     records: list[Any] = []
     pos = 0
@@ -973,6 +976,15 @@ def _ed25519_is_small_order(pt: _ExtPoint) -> bool:
     return _ed25519_point_eq(p8, _ED25519_NEUTRAL)
 
 
+def _ed25519_encode(pt: _ExtPoint) -> bytes:
+    """Canonically encode an extended Edwards point to 32 bytes per RFC 8032 §5.1.2."""
+    x, y, z, _ = pt
+    z_inv = pow(z, _ED25519_P - 2, _ED25519_P)
+    aff_x = (x * z_inv) % _ED25519_P
+    aff_y = (y * z_inv) % _ED25519_P
+    return (aff_y | ((aff_x & 1) << 255)).to_bytes(32, "little")
+
+
 def _init_ed25519_basepoint() -> _ExtPoint:
     by = (4 * pow(5, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
     enc = by.to_bytes(32, "little")
@@ -981,7 +993,30 @@ def _init_ed25519_basepoint() -> _ExtPoint:
     return pt
 
 
+def _init_ed25519_torsion8_encodings() -> frozenset[bytes]:
+    """Derive all 8 canonical 32-byte Torsion-8 encodings ([8]P == O) once at import."""
+    for y_candidate in range(2, 256):
+        pt = _ed25519_decompress(y_candidate.to_bytes(32, "little"))
+        if pt is None:
+            continue
+        gen = _ed25519_scalar_mul(_ED25519_L, pt)
+        p2 = _ed25519_point_add(gen, gen)
+        p4 = _ed25519_point_add(p2, p2)
+        if not _ed25519_point_eq(p4, _ED25519_NEUTRAL):
+            cur = _ED25519_NEUTRAL
+            encodings: set[bytes] = set()
+            for _ in range(8):
+                encodings.add(_ed25519_encode(cur))
+                cur = _ed25519_point_add(cur, gen)
+            assert _ed25519_point_eq(cur, _ED25519_NEUTRAL)
+            assert len(encodings) == 8
+            return frozenset(encodings)
+    raise RuntimeError("Failed to initialize Ed25519 Torsion-8 subgroup")
+
+
 _ED25519_BASE: _ExtPoint = _init_ed25519_basepoint()
+_ED25519_TORSION8_ENCODINGS: frozenset[bytes] = _init_ed25519_torsion8_encodings()
+_ED25519_MASK_255: int = (1 << 255) - 1
 
 
 class ValidatedPublicKey:
@@ -1043,6 +1078,11 @@ def validate_ed25519_public_key(
 def verify_ed25519_strict(key: ValidatedPublicKey, sig_hex: str, message: bytes, context: str) -> None:
     """Verify strict non-malleable Ed25519 signature per SPEC-SIG-002."""
     sig_bytes = bytes.fromhex(sig_hex)
+    if len(sig_bytes) != 64:
+        raise VerificationError(
+            EXIT_SIGNATURE_OR_DOMAIN_ERROR,
+            f"{context}: Ed25519 signature must be 64 bytes",
+        )
     r_bytes = sig_bytes[:32]
     s_scalar = int.from_bytes(sig_bytes[32:], "little")
 
@@ -1052,25 +1092,18 @@ def verify_ed25519_strict(key: ValidatedPublicKey, sig_hex: str, message: bytes,
             f"{context}: Non-canonical Ed25519 signature scalar S >= L",
         )
 
-    r_pt = _ed25519_decompress(r_bytes)
-    if r_pt is None:
+    r_y = int.from_bytes(r_bytes, "little") & _ED25519_MASK_255
+    r_sign = (r_bytes[31] >> 7) & 1
+    if r_y >= _ED25519_P or (r_sign == 1 and (r_y == 1 or r_y == _ED25519_P - 1)):
         raise VerificationError(
             EXIT_SIGNATURE_OR_DOMAIN_ERROR,
             f"{context}: Invalid or non-canonical Ed25519 R point encoding",
         )
-    if _ed25519_is_small_order(r_pt):
+
+    if r_bytes in _ED25519_TORSION8_ENCODINGS:
         raise VerificationError(
             EXIT_SIGNATURE_OR_DOMAIN_ERROR,
             f"{context}: Small-order (torsion-8) Ed25519 R point rejected",
-        )
-
-    k_int = int.from_bytes(hashlib.sha512(r_bytes + key.pub_bytes + message).digest(), "little")
-    lhs = _ed25519_scalar_mul(s_scalar, _ED25519_BASE)
-    rhs = _ed25519_point_add(r_pt, _ed25519_scalar_mul(k_int, key.ext_point))
-    if not _ed25519_point_eq(lhs, rhs):
-        raise VerificationError(
-            EXIT_SIGNATURE_OR_DOMAIN_ERROR,
-            f"{context}: Ed25519 signature verification failed",
         )
 
     try:
@@ -1078,7 +1111,7 @@ def verify_ed25519_strict(key: ValidatedPublicKey, sig_hex: str, message: bytes,
     except InvalidSignature as exc:
         raise VerificationError(
             EXIT_SIGNATURE_OR_DOMAIN_ERROR,
-            f"{context}: Ed25519 signature rejected by OpenSSL",
+            f"{context}: Ed25519 signature verification failed",
         ) from exc
 
 
@@ -1760,19 +1793,61 @@ def _read_file_bounded(
     exit_code_on_io_error: int,
     label: str,
 ) -> bytes:
-    """Ingest at most `max_bytes + 1` bytes from `path` (SPEC-JCS-017(2)).
+    """Ingest at most `max_bytes + 1` bytes from a verified regular non-symlink file (`SPEC-CLI-006`, `SPEC-JCS-017(2)`).
 
-    Raises `exit_code_on_io_error` (2 or 14) in Phase A if missing/unreadable;
+    Raises `exit_code_on_io_error` (2 or 14) in Phase A if missing, unreadable, a symlink,
+    or a non-regular file (directory, FIFO, socket, character/block device);
     any oversized payload (`len == max_bytes + 1`) is rejected in Phase B (`Exit 10`).
     """
-    if not os.path.isfile(path):
+    import io
+    import stat
+
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
         raise VerificationError(
             exit_code_on_io_error,
-            f"{label} not found or not a file: {path}",
+            f"{label} not found or unreadable: {path} ({exc})",
+        ) from exc
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise VerificationError(
+            exit_code_on_io_error,
+            f"{label} must be a regular non-symlink file: {path}",
         )
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
-        with open(path, "rb") as fh:
-            return fh.read(max_bytes + 1)
+        fd = os.open(path, flags)
+        try:
+            fd_st = os.fstat(fd)
+            if not stat.S_ISREG(fd_st.st_mode):
+                raise VerificationError(
+                    exit_code_on_io_error,
+                    f"{label} descriptor is not a regular file: {path}",
+                )
+            target = max_bytes + 1
+            fio = io.FileIO(fd, "rb", closefd=False)
+            data = fio.read(target)
+            if len(data) < target:
+                extra = fio.read(target - len(data))
+                if extra:
+                    buf = bytearray(data)
+                    buf.extend(extra)
+                    while len(buf) < target:
+                        chunk = fio.read(target - len(buf))
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                    data = bytes(buf)
+            return data
+        finally:
+            os.close(fd)
     except OSError as exc:
         raise VerificationError(
             exit_code_on_io_error,
@@ -1782,9 +1857,12 @@ def _read_file_bounded(
 
 def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
     """Run Phases A through F strictly in normative order and return (exit_code, result_dict)."""
+    import io
+    import stat
+
     parser = _CleanRoomArgumentParser(
         prog="acdcr-verify",
-        description="ACDCR v0.1-draft+a1 offline evidence bundle verifier",
+        description="ACDCR v0.1-draft+a2 offline evidence bundle verifier",
         allow_abbrev=False,
     )
     parser.add_argument("--bundle", required=True, help="Path to evidence bundle directory")
@@ -1796,15 +1874,22 @@ def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
     args = parser.parse_args(argv)
 
     # -----------------------------------------------------------------------
-    # Phase A — CLI Arguments & Required File Presence (Exit 2 / Exit 14)
+    # Phase A — CLI Arguments, Symlink Rejection & Regular-File Validation (Exit 2 / Exit 14)
     # Bounded `LIMIT + 1` reads prevent unbounded RAM allocation on multi-GB files
-    # while checking existence/openability of all required files prior to Phase B.
+    # while checking existence/openability and SPEC-CLI-006 on all inputs prior to Phase B.
     # -----------------------------------------------------------------------
     bundle_dir = args.bundle
-    if not os.path.isdir(bundle_dir):
+    try:
+        bundle_st = os.lstat(bundle_dir)
+    except OSError as exc:
         raise VerificationError(
             EXIT_CLI_USAGE_ERROR,
-            f"Bundle directory does not exist: {bundle_dir}",
+            f"Bundle directory does not exist: {bundle_dir} ({exc})",
+        ) from exc
+    if stat.S_ISLNK(bundle_st.st_mode) or not stat.S_ISDIR(bundle_st.st_mode):
+        raise VerificationError(
+            EXIT_CLI_USAGE_ERROR,
+            f"Bundle path must be a real non-symlink directory: {bundle_dir}",
         )
 
     manifest_path = os.path.join(bundle_dir, "manifest.jcs.json")
@@ -1839,7 +1924,7 @@ def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
         )
     else:
         default_att_path = os.path.join(bundle_dir, "recovery_attestation.jcs.json")
-        if os.path.exists(default_att_path):
+        if os.path.lexists(default_att_path):
             raw_attestation = _read_file_bounded(
                 default_att_path,
                 MAX_ENCODED_DOC_BYTES,
