@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Independent clean-room offline verifier (`acdcr-verify`) for ACDCR v0.1-draft+a1.
+"""Independent clean-room offline verifier (`acdcr-verify`) for ACDCR v0.1-draft+a2 & v0.2-draft.
 
 Implemented strictly from the normative specifications:
   - ACDCR-SPEC-00: Architecture, Dual-Plane Threat Model & V1/V2 Roadmap
   - ACDCR-SPEC-01 (v0.1-draft+a1 / RFC-0001): Restricted-JCS Profile & Resource Bounds
   - ACDCR-SPEC-02: Evidence Hash Chain, Trust Domains & External Chain-Head Anchor
-  - ACDCR-SPEC-03 (v0.1-draft+a1 / RFC-0001): `acdcr-verify` Offline Verification CLI
-  - acdcr-evidence-bundle.schema.json (v0.1-draft)
+  - ACDCR-SPEC-03 (v0.1-draft+a2 / RFC-0001..0002): `acdcr-verify` Offline Verification CLI
+  - ACDCR-SPEC-11 (v0.2-draft / RFC-0010): Live Runtime Wrapper, Streaming Broker & V2 Offline Verification
+  - ACDCR-SPEC-12 (v0.2-draft / RFC-0010): Class 2 Persistent-State, OverlayFS, ACDCR-TREE-V2 & Recovery
+  - acdcr-evidence-bundle.schema.json (v0.1-draft & v0.2-draft)
 
 Operates completely offline using only local filesystem inputs, bounded `LIMIT + 1`
-file reads, and iterative non-recursive heap-stack JCS parsing and serialization.
+file reads, O(1)-memory streaming blob checks, and iterative non-recursive heap-stack
+JCS parsing and serialization.
 """
 
 from __future__ import annotations
@@ -30,7 +33,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 # Normative Constants (ACDCR-SPEC-01 v0.1-draft+a1, ACDCR-SPEC-02, ACDCR-SPEC-03)
 # ---------------------------------------------------------------------------
 
-SPEC_VERSION = "acdcr-spec/v0.1-draft"
+SPEC_VERSION_V1 = "acdcr-spec/v0.1-draft"
+SPEC_VERSION_V2 = "acdcr-spec/v0.2-draft"
+SPEC_VERSION = SPEC_VERSION_V1
 
 MIN_SAFE_INT = -9007199254740991  # -(2^53 - 1)
 MAX_SAFE_INT = 9007199254740991   # +(2^53 - 1)
@@ -44,6 +49,11 @@ MAX_STRING_UTF8_BYTES = 65_536           # 64 KiB
 MAX_OBJECT_MEMBERS = 1_024
 MAX_ARRAY_ELEMENTS = 4_096
 MAX_TOTAL_NODES = 16_384
+
+# RFC-0010 / SPEC-V2-ENV-004 Offline Content-Addressed Blob Bounds
+MAX_BLOB_BYTES = 67_108_864              # 64 MiB per blob
+MAX_BUNDLE_BLOBS_TOTAL_BYTES = 268_435_456  # 256 MiB aggregate bundle blobs
+BLOB_READ_CHUNK_BYTES = 65_536           # 64 KiB streaming read chunk
 
 EXIT_VALID = 0
 EXIT_CLI_USAGE_ERROR = 2
@@ -78,7 +88,7 @@ ANCHOR_AUTHORIZED_DOMAINS: frozenset[str] = frozenset({
     "recovery_verifier",
 })
 
-EVENT_TYPE_TO_DOMAIN: dict[str, str] = {
+V1_EVENT_TYPE_TO_DOMAIN: dict[str, str] = {
     "RUN_LEASE_ISSUED": "policy_authority",
     "CAPABILITY_CONTRACT_BOUND": "policy_authority",
     "PROMPT_ASSEMBLY_RECORDED": "broker_gateway",
@@ -91,7 +101,69 @@ EVENT_TYPE_TO_DOMAIN: dict[str, str] = {
     "RECOVERY_ATTESTATION": "recovery_verifier",
 }
 
-EVENT_TYPES: frozenset[str] = frozenset(EVENT_TYPE_TO_DOMAIN.keys())
+V2_ADDITIVE_EVENT_TYPE_TO_DOMAIN: dict[str, str] = {
+    "LLM_REQUEST_RECORDED": "broker_gateway",
+    "LLM_STREAM_COMPLETED": "broker_gateway",
+    "MCP_CALL_INTENT_RECORDED": "broker_gateway",
+    "POLICY_DECISION_RECORDED": "detection_engine",
+    "MCP_CALL_RECEIPT_RECORDED": "broker_gateway",
+    "PERSISTENT_STATE_MUTATION_EVALUATED": "broker_gateway",
+    "SHELL_EXEC_EVALUATED": "broker_gateway",
+    "WORKSPACE_COMMIT_ATTESTED": "recovery_verifier",
+    "WORKSPACE_OVERLAY_DISPOSITION_RECORDED": "os_supervisor",
+}
+
+EVENT_TYPE_TO_DOMAIN: dict[str, str] = {
+    **V1_EVENT_TYPE_TO_DOMAIN,
+    **V2_ADDITIVE_EVENT_TYPE_TO_DOMAIN,
+}
+
+V1_EVENT_TYPES: frozenset[str] = frozenset(V1_EVENT_TYPE_TO_DOMAIN.keys())
+V2_EVENT_TYPES: frozenset[str] = frozenset(EVENT_TYPE_TO_DOMAIN.keys())
+EVENT_TYPES: frozenset[str] = V1_EVENT_TYPES
+
+WRITE_CLASSES: frozenset[str] = frozenset({
+    "READ_ONLY",
+    "SAFE_TO_KEEP",
+    "MUST_COMPENSATE",
+    "UNKNOWN",
+})
+
+POLICY_DECISIONS: frozenset[str] = frozenset({"ALLOW", "HOLD", "BLOCK"})
+PROVIDER_WIRE_FORMATS: frozenset[str] = frozenset({
+    "openai_chat_completions",
+    "openai_responses",
+    "anthropic_messages",
+})
+STREAM_STATUSES: frozenset[str] = frozenset({
+    "COMPLETED",
+    "CLIENT_ABORTED",
+    "UPSTREAM_ERROR",
+    "TIMEOUT",
+    "BOUNDED_CAP_EXCEEDED",
+})
+JSONRPC_METHODS: frozenset[str] = frozenset({"tools/call", "resources/read"})
+MCP_ENVELOPE_FORMATS: frozenset[str] = frozenset({"jsonrpc_2_0_nested", "v1_flat_compat"})
+MCP_RECEIPT_OUTCOMES: frozenset[str] = frozenset({
+    "succeeded",
+    "blocked_pre_exec",
+    "blocked_gate_precheck",
+    "upstream_error",
+    "timed_out",
+})
+PERSISTENT_STORE_KINDS: frozenset[str] = frozenset({
+    "overlay_workspace",
+    "persistent_memory",
+    "rag_index",
+})
+PERSISTENT_OPERATIONS: frozenset[str] = frozenset({
+    "read",
+    "write",
+    "delete",
+    "rename",
+    "upsert",
+})
+WORKSPACE_DISPOSITIONS: frozenset[str] = frozenset({"ATOMIC_DISCARD", "VERIFIED_COMMIT"})
 
 CONTAINMENT_RANKS: dict[str, int] = {
     "INIT": 0,
@@ -105,6 +177,7 @@ CONTAINMENT_RANKS: dict[str, int] = {
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
+BLOB_FILENAME_RE = re.compile(r"^[0-9a-f]{64}\.bin$")
 SAFE_INT_TOKEN_RE = re.compile(r"^(?:0|-?[1-9][0-9]*)$")
 SAFE_STR_CHUNK_RE = re.compile(r'[^\x00-\x1f"\\]+')
 NEEDS_ESCAPE_OR_SURROGATE_RE = re.compile(r'[\x00-\x1f"\\\ud800-\udfff]')
@@ -116,6 +189,8 @@ RECORD_HASH_PREFIX = b"ACDCR-RECORD-V1\x00"        # 16 bytes
 EVENT_SIG_PREFIX = b"ACDCR-EVENT-SIG-V1\x00"       # 19 bytes
 ANCHOR_SIG_PREFIX = b"ACDCR-ANCHOR-SIG-V1\x00"     # 20 bytes
 RECOVERY_SIG_PREFIX = b"ACDCR-RECOVERY-SIG-V1\x00" # 22 bytes
+TREE_V2_HASH_PREFIX = b"ACDCR-TREE-V2\x00"         # 14 bytes
+TREE_V2_SCHEMA = "acdcr-tree-v2"
 
 # RFC 8032 Section 5.1 Ed25519 Curve Parameters
 _ED25519_P = (1 << 255) - 19
@@ -1116,6 +1191,85 @@ def verify_ed25519_strict(key: ValidatedPublicKey, sig_hex: str, message: bytes,
 
 
 # ---------------------------------------------------------------------------
+# Canonical Directory-Tree Hash (`ACDCR-TREE-V2\x00`, ACDCR-SPEC-12 SPEC-C2-001)
+# ---------------------------------------------------------------------------
+
+def _validate_tree_v2_relpath(path: Any, label: str) -> str:
+    if not isinstance(path, str) or len(path) < 1:
+        raise VerificationError(EXIT_SCHEMA_ERROR, f"{label}: path must be a non-empty string")
+    _validate_and_measure_string(path)
+    if "\x00" in path or path.startswith("/") or path.endswith("/") or path.startswith("./"):
+        raise VerificationError(EXIT_SCHEMA_ERROR, f"{label}: invalid relative path {path!r}")
+    for seg in path.split("/"):
+        if seg in ("", ".", ".."):
+            raise VerificationError(EXIT_SCHEMA_ERROR, f"{label}: invalid path segment in {path!r}")
+    return path
+
+
+def _canonicalize_tree_v2_entry(entry: Any, idx: int) -> dict[str, Any]:
+    label = f"tree_v2.entries[{idx}]"
+    obj = _require_object(entry, label)
+    kind = obj.get("kind")
+    if kind == "file":
+        _require_object(obj, label, {"content_sha256", "kind", "mode", "path", "size_bytes"})
+        path = _validate_tree_v2_relpath(obj["path"], f"{label}.path")
+        mode = _require_safe_int(obj["mode"], f"{label}.mode", minimum=0)
+        if mode > 0o777:
+            raise VerificationError(EXIT_SCHEMA_ERROR, f"{label}.mode: Must be <= 511 (got {mode})")
+        return {
+            "content_sha256": _require_hex64(obj["content_sha256"], f"{label}.content_sha256"),
+            "kind": "file",
+            "mode": mode,
+            "path": path,
+            "size_bytes": _require_safe_int(obj["size_bytes"], f"{label}.size_bytes", minimum=0),
+        }
+    if kind == "dir":
+        _require_object(obj, label, {"kind", "mode", "opaque", "path"})
+        path = _validate_tree_v2_relpath(obj["path"], f"{label}.path")
+        mode = _require_safe_int(obj["mode"], f"{label}.mode", minimum=0)
+        if mode > 0o777:
+            raise VerificationError(EXIT_SCHEMA_ERROR, f"{label}.mode: Must be <= 511 (got {mode})")
+        return {
+            "kind": "dir",
+            "mode": mode,
+            "opaque": _require_bool(obj["opaque"], f"{label}.opaque"),
+            "path": path,
+        }
+    if kind == "whiteout":
+        _require_object(obj, label, {"kind", "path"})
+        path = _validate_tree_v2_relpath(obj["path"], f"{label}.path")
+        return {
+            "kind": "whiteout",
+            "path": path,
+        }
+    raise VerificationError(EXIT_SCHEMA_ERROR, f"{label}.kind: Unsupported entry kind {kind!r}")
+
+
+def serialize_canonical_tree_v2(entries: list[dict[str, Any]]) -> bytes:
+    """Sort entries by UTF-16 code-unit order of `path` and serialize `acdcr-tree-v2` via Restricted-JCS."""
+    if not isinstance(entries, list):
+        raise VerificationError(EXIT_SCHEMA_ERROR, "tree_v2.entries: Must be a list")
+    normalized: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for idx, entry in enumerate(entries):
+        norm = _canonicalize_tree_v2_entry(entry, idx)
+        p = norm["path"]
+        if p in seen_paths:
+            raise VerificationError(EXIT_SCHEMA_ERROR, f"tree_v2.entries: Duplicate path {p!r}")
+        seen_paths.add(p)
+        normalized.append(norm)
+    sorted_entries = sorted(normalized, key=lambda e: jcs_utf16_sort_key(e["path"]))
+    tree_obj = {"entries": sorted_entries, "tree_schema": TREE_V2_SCHEMA}
+    return jcs_serialize(tree_obj)
+
+
+def compute_canonical_tree_v2(entries: list[dict[str, Any]]) -> str:
+    """Compute byte-exact `ACDCR-TREE-V2\\x00` directory-tree SHA-256 digest (`SPEC-C2-001`)."""
+    tree_jcs_bytes = serialize_canonical_tree_v2(entries)
+    return hashlib.sha256(TREE_V2_HASH_PREFIX + tree_jcs_bytes).hexdigest()
+
+
+# ---------------------------------------------------------------------------
 # Phase C Helpers — Schema, Type & Security Invariant Validation (Exit 11)
 # ---------------------------------------------------------------------------
 
@@ -1143,12 +1297,18 @@ def _require_object(val: Any, label: str, exact_keys: set[str] | None = None) ->
     return val
 
 
-def _require_spec_version(obj: dict[str, Any], label: str) -> None:
-    if obj.get("spec_version") != SPEC_VERSION:
+def _require_spec_version(obj: dict[str, Any], label: str, expected_version: str = SPEC_VERSION_V1) -> None:
+    if obj.get("spec_version") != expected_version:
         raise VerificationError(
             EXIT_SCHEMA_ERROR,
-            f"{label}: spec_version must equal {SPEC_VERSION!r}",
+            f"{label}: spec_version must equal {expected_version!r}",
         )
+
+
+def _require_str(val: Any, field_label: str) -> str:
+    if not isinstance(val, str):
+        raise VerificationError(EXIT_SCHEMA_ERROR, f"{field_label}: Must be a string")
+    return val
 
 
 def _require_non_empty_str(val: Any, field_label: str) -> str:
@@ -1158,6 +1318,18 @@ def _require_non_empty_str(val: Any, field_label: str) -> str:
             f"{field_label}: Must be a non-empty string",
         )
     return val
+
+
+def _require_nullable_str(val: Any, field_label: str) -> str | None:
+    if val is None:
+        return None
+    return _require_str(val, field_label)
+
+
+def _require_nullable_non_empty_str(val: Any, field_label: str) -> str | None:
+    if val is None:
+        return None
+    return _require_non_empty_str(val, field_label)
 
 
 def _require_bool(val: Any, field_label: str) -> bool:
@@ -1177,6 +1349,12 @@ def _require_safe_int(val: Any, field_label: str, minimum: int | None = None) ->
     return val
 
 
+def _require_nullable_safe_int(val: Any, field_label: str, minimum: int | None = None) -> int | None:
+    if val is None:
+        return None
+    return _require_safe_int(val, field_label, minimum=minimum)
+
+
 def _require_hex64(val: Any, field_label: str) -> str:
     if not isinstance(val, str) or not HEX64_RE.match(val):
         raise VerificationError(
@@ -1184,6 +1362,12 @@ def _require_hex64(val: Any, field_label: str) -> str:
             f"{field_label}: Must be a 64-character lowercase hex string",
         )
     return val
+
+
+def _require_nullable_hex64(val: Any, field_label: str) -> str | None:
+    if val is None:
+        return None
+    return _require_hex64(val, field_label)
 
 
 def _require_hex128(val: Any, field_label: str) -> str:
@@ -1195,6 +1379,86 @@ def _require_hex128(val: Any, field_label: str) -> str:
     return val
 
 
+def _require_enum(val: Any, allowed: frozenset[str], field_label: str) -> str:
+    if not isinstance(val, str) or val not in allowed:
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{field_label}: Invalid value {val!r}",
+        )
+    return val
+
+
+def _require_const(val: Any, expected: str, field_label: str) -> str:
+    if not isinstance(val, str) or val != expected:
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{field_label}: Must equal {expected!r} (got {val!r})",
+        )
+    return val
+
+
+def _require_non_neg_int_list(val: Any, field_label: str) -> list[int]:
+    if not isinstance(val, list):
+        raise VerificationError(EXIT_SCHEMA_ERROR, f"{field_label}: Must be an array")
+    out: list[int] = []
+    for i, item in enumerate(val):
+        out.append(_require_safe_int(item, f"{field_label}[{i}]", minimum=0))
+    return out
+
+
+def _require_write_summary(val: Any, field_label: str) -> dict[str, int]:
+    ws = _require_object(
+        val,
+        field_label,
+        {"must_compensate", "compensated", "safe_to_keep", "unknown"},
+    )
+    return {
+        "must_compensate": _require_safe_int(ws["must_compensate"], f"{field_label}.must_compensate", minimum=0),
+        "compensated": _require_safe_int(ws["compensated"], f"{field_label}.compensated", minimum=0),
+        "safe_to_keep": _require_safe_int(ws["safe_to_keep"], f"{field_label}.safe_to_keep", minimum=0),
+        "unknown": _require_safe_int(ws["unknown"], f"{field_label}.unknown", minimum=0),
+    }
+
+
+def _validate_blobs_present(payload: dict[str, Any], payload_label: str) -> None:
+    """Validate optional `blobs_present` array on any v0.2-draft EvidenceRecord.payload."""
+    if "blobs_present" not in payload:
+        return
+    bp = payload["blobs_present"]
+    if not isinstance(bp, list):
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{payload_label}.blobs_present: Must be an array",
+        )
+    for b_idx, bref in enumerate(bp):
+        b_label = f"{payload_label}.blobs_present[{b_idx}]"
+        b_obj = _require_object(bref, b_label, {"sha256", "size_bytes"})
+        _require_hex64(b_obj["sha256"], f"{b_label}.sha256")
+        _require_safe_int(b_obj["size_bytes"], f"{b_label}.size_bytes", minimum=0)
+
+
+def _require_v2_payload_keys(
+    payload: dict[str, Any],
+    payload_label: str,
+    required_keys: set[str],
+) -> None:
+    """Enforce strict `additionalProperties: false` + optional `blobs_present` on V2 additive payloads."""
+    actual = set(payload.keys())
+    missing = required_keys - actual
+    extra = actual - (required_keys | {"blobs_present"})
+    if missing:
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{payload_label}: Missing required field(s): {sorted(missing)}",
+        )
+    if extra:
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{payload_label}: Unknown field(s) prohibited: {sorted(extra)}",
+        )
+    _validate_blobs_present(payload, payload_label)
+
+
 def _require_trust_domain(val: Any, field_label: str) -> str:
     if not isinstance(val, str) or val not in TRUST_DOMAINS:
         raise VerificationError(
@@ -1204,16 +1468,9 @@ def _require_trust_domain(val: Any, field_label: str) -> str:
     return val
 
 
-def validate_phase_c(
-    trust_store_raw: Any,
-    manifest_raw: Any,
-    events_raw: list[Any],
-    anchor_raw: Any,
-    attestation_raw: Any | None,
-) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any], dict[str, Any] | None, bool]:
-    """Execute Phase C — Schema, Type & Security Invariant Validation (Exit 11)."""
+def _validate_trust_store(trust_store_raw: Any, expected_version: str) -> dict[str, Any]:
     trust_store = _require_object(trust_store_raw, "trust_store", {"spec_version", "keys"})
-    _require_spec_version(trust_store, "trust_store")
+    _require_spec_version(trust_store, "trust_store", expected_version)
     keys_val = trust_store["keys"]
     if not isinstance(keys_val, list) or len(keys_val) < 1:
         raise VerificationError(EXIT_SCHEMA_ERROR, "trust_store.keys: Must be a non-empty array")
@@ -1248,23 +1505,232 @@ def validate_phase_c(
                 EXIT_SCHEMA_ERROR,
                 f"recovery_verifier key {kid!r} must have off_host_sealed == true",
             )
+    return trust_store
 
-    manifest = _require_object(
-        manifest_raw,
-        "manifest",
-        {"spec_version", "bundle_id", "run_id", "agent_id", "created_at_unix_ms"},
+
+def _validate_detection_verdict_payload(
+    payload: dict[str, Any],
+    r_label: str,
+    rec_seq: int,
+    is_v2: bool,
+) -> None:
+    req_fields = [
+        "source_channel",
+        "verdict",
+        "engine_version",
+        "ruleset_hash",
+        "evaluated_through_seq",
+    ]
+    if is_v2:
+        req_fields.append("canonical_event_log_hash")
+    for req_k in req_fields:
+        if req_k not in payload:
+            raise VerificationError(
+                EXIT_SCHEMA_ERROR,
+                f"{r_label}.payload: Missing required DETECTION_VERDICT field {req_k!r}",
+            )
+    src_ch = payload["source_channel"]
+    if not isinstance(src_ch, str) or src_ch not in ("deterministic", "ml"):
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{r_label}.payload.source_channel: Must be 'deterministic' or 'ml'",
+        )
+    verdict = payload["verdict"]
+    if not isinstance(verdict, str) or verdict not in ("BLOCK", "HOLD", "ESCALATE"):
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{r_label}.payload.verdict: Invalid verdict {verdict!r}",
+        )
+    if src_ch == "ml" and verdict != "ESCALATE":
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{r_label}.payload: ML detection channel may only emit 'ESCALATE' (got {verdict!r})",
+        )
+    _require_non_empty_str(payload["engine_version"], f"{r_label}.payload.engine_version")
+    _require_hex64(payload["ruleset_hash"], f"{r_label}.payload.ruleset_hash")
+    eval_seq = _require_safe_int(
+        payload["evaluated_through_seq"],
+        f"{r_label}.payload.evaluated_through_seq",
+        minimum=0,
     )
-    _require_spec_version(manifest, "manifest")
+    if rec_seq >= 0 and eval_seq > rec_seq:
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{r_label}.payload.evaluated_through_seq ({eval_seq}) exceeds seq ({rec_seq})",
+        )
+    if is_v2:
+        _require_hex64(payload["canonical_event_log_hash"], f"{r_label}.payload.canonical_event_log_hash")
+
+
+def _validate_recovery_attestation(
+    attestation_raw: Any,
+    expected_version: str,
+) -> dict[str, Any]:
+    is_v2 = expected_version == SPEC_VERSION_V2
+    att_exact_keys = {
+        "spec_version",
+        "bundle_id",
+        "run_id",
+        "verified_head_seq",
+        "verified_head_record_hash",
+        "restored_baseline_hash",
+        "baseline_created_seq",
+        "first_tainted_seq",
+        "write_summary",
+        "prior_leases_revoked",
+        "new_run_lease_id",
+        "gated_initial_actions_count",
+        "quarantined_input_hashes",
+        "attested_at_unix_ms",
+        "signer_key_id",
+        "signature",
+    }
+    if is_v2:
+        att_exact_keys |= {"session_id", "slot_id", "workspace_disposition_sha256"}
+
+    att = _require_object(attestation_raw, "recovery_attestation", att_exact_keys)
+    _require_spec_version(att, "recovery_attestation", expected_version)
+    _require_non_empty_str(att["bundle_id"], "recovery_attestation.bundle_id")
+    att_run_id = _require_non_empty_str(att["run_id"], "recovery_attestation.run_id")
+    if is_v2:
+        _require_non_empty_str(att["session_id"], "recovery_attestation.session_id")
+        _require_non_empty_str(att["slot_id"], "recovery_attestation.slot_id")
+        _require_hex64(
+            att["workspace_disposition_sha256"],
+            "recovery_attestation.workspace_disposition_sha256",
+        )
+    _require_safe_int(att["verified_head_seq"], "recovery_attestation.verified_head_seq", minimum=0)
+    _require_hex64(att["verified_head_record_hash"], "recovery_attestation.verified_head_record_hash")
+    _require_hex64(att["restored_baseline_hash"], "recovery_attestation.restored_baseline_hash")
+    baseline_seq = _require_safe_int(
+        att["baseline_created_seq"],
+        "recovery_attestation.baseline_created_seq",
+        minimum=-1,
+    )
+
+    first_tainted = att["first_tainted_seq"]
+    if first_tainted is not None:
+        tainted_seq = _require_safe_int(
+            first_tainted,
+            "recovery_attestation.first_tainted_seq",
+            minimum=0,
+        )
+        if not (baseline_seq < tainted_seq):
+            raise VerificationError(
+                EXIT_SCHEMA_ERROR,
+                f"recovery_attestation: baseline_created_seq ({baseline_seq}) must predate first_tainted_seq ({tainted_seq})",
+            )
+
+    ws = _require_write_summary(att["write_summary"], "recovery_attestation.write_summary")
+    if ws["unknown"] != 0:
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"recovery_attestation: write_summary.unknown must equal 0 (got {ws['unknown']})",
+        )
+    if ws["compensated"] != ws["must_compensate"]:
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"recovery_attestation: write_summary.compensated ({ws['compensated']}) != must_compensate ({ws['must_compensate']})",
+        )
+
+    revoked = _require_bool(att["prior_leases_revoked"], "recovery_attestation.prior_leases_revoked")
+    if not revoked:
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            "recovery_attestation: prior_leases_revoked must be true",
+        )
+
+    new_lease = _require_non_empty_str(
+        att["new_run_lease_id"],
+        "recovery_attestation.new_run_lease_id",
+    )
+    if new_lease == att_run_id:
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            "recovery_attestation: new_run_lease_id must not equal run_id",
+        )
+
+    gated_cnt = _require_safe_int(
+        att["gated_initial_actions_count"],
+        "recovery_attestation.gated_initial_actions_count",
+    )
+    if gated_cnt < 1:
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"recovery_attestation: gated_initial_actions_count must be >= 1 (got {gated_cnt})",
+        )
+
+    q_hashes = att["quarantined_input_hashes"]
+    if not isinstance(q_hashes, list):
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            "recovery_attestation.quarantined_input_hashes: Must be an array",
+        )
+    for q_idx, qh in enumerate(q_hashes):
+        _require_hex64(qh, f"recovery_attestation.quarantined_input_hashes[{q_idx}]")
+
+    _require_safe_int(att["attested_at_unix_ms"], "recovery_attestation.attested_at_unix_ms", minimum=0)
+    _require_non_empty_str(att["signer_key_id"], "recovery_attestation.signer_key_id")
+    _require_hex128(att["signature"], "recovery_attestation.signature")
+    return att
+
+
+def validate_phase_c(
+    trust_store_raw: Any,
+    manifest_raw: Any,
+    events_raw: list[Any],
+    anchor_raw: Any,
+    attestation_raw: Any | None,
+) -> tuple[
+    dict[str, Any],
+    dict[str, Any],
+    list[dict[str, Any]],
+    dict[str, Any],
+    dict[str, Any] | None,
+    bool,
+    dict[str, Any] | None,
+]:
+    """Execute Phase C — Dual-Version Dispatch, Schema, Type & Security Invariant Validation (Exit 11)."""
+    manifest_probe = _require_object(manifest_raw, "manifest")
+    spec_version = manifest_probe.get("spec_version")
+    if spec_version not in (SPEC_VERSION_V1, SPEC_VERSION_V2):
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"manifest: Unrecognized or missing spec_version {spec_version!r}",
+        )
+    is_v2 = spec_version == SPEC_VERSION_V2
+
+    trust_store = _validate_trust_store(trust_store_raw, spec_version)
+
+    manifest_exact_keys = {
+        "spec_version",
+        "bundle_id",
+        "run_id",
+        "agent_id",
+        "created_at_unix_ms",
+    }
+    if is_v2:
+        manifest_exact_keys |= {"session_id", "slot_id"}
+    manifest = _require_object(manifest_raw, "manifest", manifest_exact_keys)
+    _require_spec_version(manifest, "manifest", spec_version)
     _require_non_empty_str(manifest["bundle_id"], "manifest.bundle_id")
     _require_non_empty_str(manifest["run_id"], "manifest.run_id")
     _require_non_empty_str(manifest["agent_id"], "manifest.agent_id")
     _require_safe_int(manifest["created_at_unix_ms"], "manifest.created_at_unix_ms", minimum=0)
+    if is_v2:
+        _require_non_empty_str(manifest["session_id"], "manifest.session_id")
+        _require_non_empty_str(manifest["slot_id"], "manifest.slot_id")
 
     events: list[dict[str, Any]] = []
     current_containment_state: str | None = None
     saw_recovery_att_in_torn_down = False
     saw_recovered_transition = False
+    unresolved_unknown_write_seqs: list[int] = []
+    pending_commit_attestation_seqs: set[int] = set()
+    finalized_commit_attestation_seqs: set[int] = set()
+    latest_workspace_disposition: dict[str, Any] | None = None
 
+    allowed_event_types = V2_EVENT_TYPES if is_v2 else V1_EVENT_TYPES
     record_exact_keys = {
         "spec_version",
         "run_id",
@@ -1278,113 +1744,85 @@ def validate_phase_c(
         "signer_key_id",
         "signature",
     }
+    if is_v2:
+        record_exact_keys |= {"session_id", "slot_id", "agent_id"}
 
     for idx, rec_raw in enumerate(events_raw):
         r_label = f"events[{idx}]"
         rec = _require_object(rec_raw, r_label, record_exact_keys)
-        _require_spec_version(rec, r_label)
+        _require_spec_version(rec, r_label, spec_version)
         _require_non_empty_str(rec["run_id"], f"{r_label}.run_id")
+        if is_v2:
+            _require_non_empty_str(rec["session_id"], f"{r_label}.session_id")
+            _require_non_empty_str(rec["slot_id"], f"{r_label}.slot_id")
+            _require_non_empty_str(rec["agent_id"], f"{r_label}.agent_id")
         rec_seq = _require_safe_int(rec["seq"], f"{r_label}.seq")
         _require_safe_int(rec["timestamp_unix_ms"], f"{r_label}.timestamp_unix_ms", minimum=0)
+        # Phase C validates TrustDomain membership ONLY; SPEC-SIG-004 (event_type, trust_domain)
+        # authorization is strictly deferred to Phase E (Exit 13) per ACDCR-SPEC-03 & ACDCR-SPEC-11 §3.3.
         _require_trust_domain(rec["trust_domain"], f"{r_label}.trust_domain")
 
         ev_type = rec["event_type"]
-        if not isinstance(ev_type, str) or ev_type not in EVENT_TYPES:
+        if not isinstance(ev_type, str) or ev_type not in allowed_event_types:
             raise VerificationError(
                 EXIT_SCHEMA_ERROR,
-                f"{r_label}.event_type: Unrecognized event_type {ev_type!r}",
+                f"{r_label}.event_type: Unrecognized event_type {ev_type!r} for {spec_version}",
             )
 
-        payload = _require_object(rec["payload"], f"{r_label}.payload")
+        p_label = f"{r_label}.payload"
+        payload = _require_object(rec["payload"], p_label)
         _require_hex64(rec["prev_hash"], f"{r_label}.prev_hash")
         _require_hex64(rec["record_hash"], f"{r_label}.record_hash")
         _require_non_empty_str(rec["signer_key_id"], f"{r_label}.signer_key_id")
         _require_hex128(rec["signature"], f"{r_label}.signature")
 
+        if is_v2:
+            _validate_blobs_present(payload, p_label)
+
         if ev_type == "DETECTION_VERDICT":
-            for req_k in (
-                "source_channel",
-                "verdict",
-                "engine_version",
-                "ruleset_hash",
-                "evaluated_through_seq",
-            ):
-                if req_k not in payload:
-                    raise VerificationError(
-                        EXIT_SCHEMA_ERROR,
-                        f"{r_label}.payload: Missing required DETECTION_VERDICT field {req_k!r}",
-                    )
-            src_ch = payload["source_channel"]
-            if not isinstance(src_ch, str) or src_ch not in ("deterministic", "ml"):
-                raise VerificationError(
-                    EXIT_SCHEMA_ERROR,
-                    f"{r_label}.payload.source_channel: Must be 'deterministic' or 'ml'",
-                )
-            verdict = payload["verdict"]
-            if not isinstance(verdict, str) or verdict not in ("BLOCK", "HOLD", "ESCALATE"):
-                raise VerificationError(
-                    EXIT_SCHEMA_ERROR,
-                    f"{r_label}.payload.verdict: Invalid verdict {verdict!r}",
-                )
-            if src_ch == "ml" and verdict != "ESCALATE":
-                raise VerificationError(
-                    EXIT_SCHEMA_ERROR,
-                    f"{r_label}.payload: ML detection channel may only emit 'ESCALATE' (got {verdict!r})",
-                )
-            _require_non_empty_str(payload["engine_version"], f"{r_label}.payload.engine_version")
-            _require_hex64(payload["ruleset_hash"], f"{r_label}.payload.ruleset_hash")
-            eval_seq = _require_safe_int(
-                payload["evaluated_through_seq"],
-                f"{r_label}.payload.evaluated_through_seq",
-                minimum=0,
-            )
-            if rec_seq >= 0 and eval_seq > rec_seq:
-                raise VerificationError(
-                    EXIT_SCHEMA_ERROR,
-                    f"{r_label}.payload.evaluated_through_seq ({eval_seq}) exceeds seq ({rec_seq})",
-                )
+            _validate_detection_verdict_payload(payload, r_label, rec_seq, is_v2=is_v2)
 
         elif ev_type == "CONTAINMENT_STATE_TRANSITION":
             if "from_state" not in payload or "to_state" not in payload:
                 raise VerificationError(
                     EXIT_SCHEMA_ERROR,
-                    f"{r_label}.payload: Missing 'from_state' or 'to_state'",
+                    f"{p_label}: Missing 'from_state' or 'to_state'",
                 )
             from_st = payload["from_state"]
             to_st = payload["to_state"]
             if not isinstance(from_st, str) or from_st not in CONTAINMENT_RANKS:
                 raise VerificationError(
                     EXIT_SCHEMA_ERROR,
-                    f"{r_label}.payload.from_state: Invalid containment state {from_st!r}",
+                    f"{p_label}.from_state: Invalid containment state {from_st!r}",
                 )
             if not isinstance(to_st, str) or to_st not in CONTAINMENT_RANKS:
                 raise VerificationError(
                     EXIT_SCHEMA_ERROR,
-                    f"{r_label}.payload.to_state: Invalid containment state {to_st!r}",
+                    f"{p_label}.to_state: Invalid containment state {to_st!r}",
                 )
             if CONTAINMENT_RANKS[to_st] <= CONTAINMENT_RANKS[from_st]:
                 raise VerificationError(
                     EXIT_SCHEMA_ERROR,
-                    f"{r_label}.payload: Non-monotonic containment transition {from_st} -> {to_st}",
+                    f"{p_label}: Non-monotonic containment transition {from_st} -> {to_st}",
                 )
             if current_containment_state is None:
                 if from_st not in ("INIT", "RUNNING"):
                     raise VerificationError(
                         EXIT_SCHEMA_ERROR,
-                        f"{r_label}.payload: Initial containment transition must start from INIT or RUNNING (got {from_st!r})",
+                        f"{p_label}: Initial containment transition must start from INIT or RUNNING (got {from_st!r})",
                     )
             else:
                 if from_st != current_containment_state:
                     raise VerificationError(
                         EXIT_SCHEMA_ERROR,
-                        f"{r_label}.payload: Discontinuous transition from_state {from_st!r} != current state {current_containment_state!r}",
+                        f"{p_label}: Discontinuous transition from_state {from_st!r} != current state {current_containment_state!r}",
                     )
 
             if to_st == "RECOVERED":
                 if current_containment_state != "TORN_DOWN" or not saw_recovery_att_in_torn_down:
                     raise VerificationError(
                         EXIT_SCHEMA_ERROR,
-                        f"{r_label}.payload: Transition to RECOVERED requires preceding RECOVERY_ATTESTATION while in TORN_DOWN",
+                        f"{p_label}: Transition to RECOVERED requires preceding RECOVERY_ATTESTATION while in TORN_DOWN",
                     )
                 saw_recovered_transition = True
 
@@ -1401,7 +1839,810 @@ def validate_phase_c(
                     f"{r_label}: SHADOW_SINK_EXCHANGE prohibited in containment state {current_containment_state!r}",
                 )
 
+        elif is_v2 and ev_type == "OS_SUPERVISOR_OBSERVATION":
+            if "observation_kind" in payload:
+                obs_kind = _require_non_empty_str(
+                    payload["observation_kind"], f"{p_label}.observation_kind"
+                )
+                if obs_kind == "in_slot_shell_exec":
+                    for req_k in (
+                        "call_id",
+                        "cgroup_isolated",
+                        "netns_isolated",
+                        "mntns_overlay_isolated",
+                        "no_new_privs",
+                        "seccomp_enforced",
+                    ):
+                        if req_k not in payload:
+                            raise VerificationError(
+                                EXIT_SCHEMA_ERROR,
+                                f"{p_label}: Missing required in_slot_shell_exec field {req_k!r}",
+                            )
+                    _require_non_empty_str(payload["call_id"], f"{p_label}.call_id")
+                    _require_bool(payload["cgroup_isolated"], f"{p_label}.cgroup_isolated")
+                    _require_bool(payload["netns_isolated"], f"{p_label}.netns_isolated")
+                    _require_bool(payload["mntns_overlay_isolated"], f"{p_label}.mntns_overlay_isolated")
+                    _require_bool(payload["no_new_privs"], f"{p_label}.no_new_privs")
+                    _require_bool(payload["seccomp_enforced"], f"{p_label}.seccomp_enforced")
+                elif obs_kind == "pre_commit_overlay_staged":
+                    for req_k in (
+                        "scope_id",
+                        "cgroup_procs_empty",
+                        "overlay_merged_unmounted",
+                        "lowerdir_pre_tree_sha256",
+                        "upperdir_diff_sha256",
+                        "expected_post_tree_sha256",
+                    ):
+                        if req_k not in payload:
+                            raise VerificationError(
+                                EXIT_SCHEMA_ERROR,
+                                f"{p_label}: Missing required pre_commit_overlay_staged field {req_k!r}",
+                            )
+                    _require_non_empty_str(payload["scope_id"], f"{p_label}.scope_id")
+                    _require_bool(payload["cgroup_procs_empty"], f"{p_label}.cgroup_procs_empty")
+                    _require_bool(
+                        payload["overlay_merged_unmounted"], f"{p_label}.overlay_merged_unmounted"
+                    )
+                    _require_hex64(
+                        payload["lowerdir_pre_tree_sha256"], f"{p_label}.lowerdir_pre_tree_sha256"
+                    )
+                    _require_hex64(payload["upperdir_diff_sha256"], f"{p_label}.upperdir_diff_sha256")
+                    _require_hex64(
+                        payload["expected_post_tree_sha256"], f"{p_label}.expected_post_tree_sha256"
+                    )
+
+        elif ev_type == "LLM_REQUEST_RECORDED":
+            _require_v2_payload_keys(
+                payload,
+                p_label,
+                {
+                    "record_kind",
+                    "call_id",
+                    "provider_wire_format",
+                    "endpoint_path",
+                    "model",
+                    "streaming",
+                    "request_body_sha256",
+                    "request_bytes",
+                    "prompt_taint_active",
+                    "taint_source_seqs",
+                    "peer_pid",
+                    "peer_uid",
+                    "peer_gid",
+                    "peer_pidfd_verified",
+                    "peer_cgroup_verified",
+                },
+            )
+            _require_const(payload["record_kind"], "llm_request", f"{p_label}.record_kind")
+            _require_non_empty_str(payload["call_id"], f"{p_label}.call_id")
+            _require_enum(
+                payload["provider_wire_format"],
+                PROVIDER_WIRE_FORMATS,
+                f"{p_label}.provider_wire_format",
+            )
+            _require_non_empty_str(payload["endpoint_path"], f"{p_label}.endpoint_path")
+            _require_non_empty_str(payload["model"], f"{p_label}.model")
+            _require_bool(payload["streaming"], f"{p_label}.streaming")
+            _require_hex64(payload["request_body_sha256"], f"{p_label}.request_body_sha256")
+            _require_safe_int(payload["request_bytes"], f"{p_label}.request_bytes", minimum=0)
+            _require_bool(payload["prompt_taint_active"], f"{p_label}.prompt_taint_active")
+            _require_non_neg_int_list(payload["taint_source_seqs"], f"{p_label}.taint_source_seqs")
+            _require_safe_int(payload["peer_pid"], f"{p_label}.peer_pid", minimum=1)
+            _require_safe_int(payload["peer_uid"], f"{p_label}.peer_uid", minimum=0)
+            _require_safe_int(payload["peer_gid"], f"{p_label}.peer_gid", minimum=0)
+            _require_bool(payload["peer_pidfd_verified"], f"{p_label}.peer_pidfd_verified")
+            _require_bool(payload["peer_cgroup_verified"], f"{p_label}.peer_cgroup_verified")
+
+        elif ev_type == "LLM_STREAM_COMPLETED":
+            _require_v2_payload_keys(
+                payload,
+                p_label,
+                {
+                    "record_kind",
+                    "call_id",
+                    "request_seq",
+                    "http_status",
+                    "stream_status",
+                    "stream_raw_sha256",
+                    "stream_bytes",
+                    "forwarded_to_guest_sha256",
+                    "forwarded_to_guest_bytes",
+                    "assembled_text_sha256",
+                    "chunk_count",
+                    "extracted_tool_call_count",
+                    "ttft_mono_ms",
+                    "duration_mono_ms",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "finish_reason",
+                },
+            )
+            _require_const(payload["record_kind"], "llm_stream_complete", f"{p_label}.record_kind")
+            call_id = _require_non_empty_str(payload["call_id"], f"{p_label}.call_id")
+            req_seq = _require_safe_int(payload["request_seq"], f"{p_label}.request_seq", minimum=0)
+            _require_safe_int(payload["http_status"], f"{p_label}.http_status", minimum=0)
+            _require_enum(payload["stream_status"], STREAM_STATUSES, f"{p_label}.stream_status")
+            _require_hex64(payload["stream_raw_sha256"], f"{p_label}.stream_raw_sha256")
+            stream_bytes = _require_safe_int(payload["stream_bytes"], f"{p_label}.stream_bytes", minimum=0)
+            _require_hex64(payload["forwarded_to_guest_sha256"], f"{p_label}.forwarded_to_guest_sha256")
+            fwd_bytes = _require_safe_int(
+                payload["forwarded_to_guest_bytes"],
+                f"{p_label}.forwarded_to_guest_bytes",
+                minimum=0,
+            )
+            _require_hex64(payload["assembled_text_sha256"], f"{p_label}.assembled_text_sha256")
+            _require_safe_int(payload["chunk_count"], f"{p_label}.chunk_count", minimum=0)
+            _require_safe_int(
+                payload["extracted_tool_call_count"],
+                f"{p_label}.extracted_tool_call_count",
+                minimum=0,
+            )
+            _require_safe_int(payload["ttft_mono_ms"], f"{p_label}.ttft_mono_ms", minimum=0)
+            _require_safe_int(payload["duration_mono_ms"], f"{p_label}.duration_mono_ms", minimum=0)
+            _require_nullable_safe_int(payload["prompt_tokens"], f"{p_label}.prompt_tokens", minimum=0)
+            _require_nullable_safe_int(
+                payload["completion_tokens"], f"{p_label}.completion_tokens", minimum=0
+            )
+            _require_nullable_str(payload["finish_reason"], f"{p_label}.finish_reason")
+
+            # Cross-record invariants (ACDCR-SPEC-11 §3.3)
+            if not (0 <= req_seq < idx):
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}.request_seq ({req_seq}) must satisfy 0 <= request_seq < {idx}",
+                )
+            req_rec = events[req_seq]
+            if req_rec["event_type"] != "LLM_REQUEST_RECORDED":
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}.request_seq ({req_seq}) must reference LLM_REQUEST_RECORDED",
+                )
+            if req_rec["payload"]["call_id"] != call_id:
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}: call_id {call_id!r} does not match referenced LLM_REQUEST_RECORDED call_id",
+                )
+            if fwd_bytes > stream_bytes:
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}: forwarded_to_guest_bytes ({fwd_bytes}) > stream_bytes ({stream_bytes})",
+                )
+
+        elif ev_type == "MCP_CALL_INTENT_RECORDED":
+            _require_v2_payload_keys(
+                payload,
+                p_label,
+                {
+                    "record_kind",
+                    "call_id",
+                    "jsonrpc_method",
+                    "envelope_format",
+                    "target_uri",
+                    "arguments_raw_sha256",
+                    "arguments_bytes",
+                    "lease_id",
+                    "declared_sink_type",
+                    "write_class",
+                    "taint_active",
+                    "originating_llm_seq",
+                },
+            )
+            _require_const(payload["record_kind"], "mcp_call_intent", f"{p_label}.record_kind")
+            _require_non_empty_str(payload["call_id"], f"{p_label}.call_id")
+            _require_enum(payload["jsonrpc_method"], JSONRPC_METHODS, f"{p_label}.jsonrpc_method")
+            _require_enum(
+                payload["envelope_format"], MCP_ENVELOPE_FORMATS, f"{p_label}.envelope_format"
+            )
+            _require_non_empty_str(payload["target_uri"], f"{p_label}.target_uri")
+            _require_hex64(payload["arguments_raw_sha256"], f"{p_label}.arguments_raw_sha256")
+            _require_safe_int(payload["arguments_bytes"], f"{p_label}.arguments_bytes", minimum=0)
+            _require_non_empty_str(payload["lease_id"], f"{p_label}.lease_id")
+            _require_nullable_non_empty_str(
+                payload["declared_sink_type"], f"{p_label}.declared_sink_type"
+            )
+            _require_enum(payload["write_class"], WRITE_CLASSES, f"{p_label}.write_class")
+            _require_bool(payload["taint_active"], f"{p_label}.taint_active")
+            orig_seq = _require_nullable_safe_int(
+                payload["originating_llm_seq"], f"{p_label}.originating_llm_seq", minimum=0
+            )
+            if orig_seq is not None and not (0 <= orig_seq < idx):
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}.originating_llm_seq ({orig_seq}) must satisfy 0 <= originating_llm_seq < {idx}",
+                )
+
+        elif ev_type == "POLICY_DECISION_RECORDED":
+            _require_v2_payload_keys(
+                payload,
+                p_label,
+                {
+                    "record_kind",
+                    "call_id",
+                    "intent_seq",
+                    "decision",
+                    "verdict_seq",
+                    "engine_version",
+                    "ruleset_hash",
+                    "contract_id",
+                    "evaluated_through_seq",
+                    "canonical_event_log_hash",
+                    "reason_code",
+                },
+            )
+            _require_const(payload["record_kind"], "policy_decision", f"{p_label}.record_kind")
+            _require_non_empty_str(payload["call_id"], f"{p_label}.call_id")
+            intent_seq = _require_safe_int(payload["intent_seq"], f"{p_label}.intent_seq", minimum=0)
+            _require_enum(payload["decision"], POLICY_DECISIONS, f"{p_label}.decision")
+            verdict_seq = _require_nullable_safe_int(
+                payload["verdict_seq"], f"{p_label}.verdict_seq", minimum=0
+            )
+            _require_non_empty_str(payload["engine_version"], f"{p_label}.engine_version")
+            _require_hex64(payload["ruleset_hash"], f"{p_label}.ruleset_hash")
+            _require_non_empty_str(payload["contract_id"], f"{p_label}.contract_id")
+            eval_seq = _require_safe_int(
+                payload["evaluated_through_seq"], f"{p_label}.evaluated_through_seq", minimum=0
+            )
+            _require_hex64(
+                payload["canonical_event_log_hash"], f"{p_label}.canonical_event_log_hash"
+            )
+            _require_non_empty_str(payload["reason_code"], f"{p_label}.reason_code")
+
+            # Cross-record invariants (ACDCR-SPEC-11 §3.3)
+            if not (0 <= intent_seq < idx):
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}.intent_seq ({intent_seq}) must satisfy 0 <= intent_seq < {idx}",
+                )
+            if not (0 <= eval_seq <= idx):
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}.evaluated_through_seq ({eval_seq}) must satisfy 0 <= evaluated_through_seq <= {idx}",
+                )
+            if verdict_seq is not None:
+                if not (0 <= verdict_seq < idx):
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}.verdict_seq ({verdict_seq}) must satisfy 0 <= verdict_seq < {idx}",
+                    )
+                if events[verdict_seq]["event_type"] != "DETECTION_VERDICT":
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}.verdict_seq ({verdict_seq}) must reference DETECTION_VERDICT",
+                    )
+
+        elif ev_type == "MCP_CALL_RECEIPT_RECORDED":
+            _require_v2_payload_keys(
+                payload,
+                p_label,
+                {
+                    "record_kind",
+                    "call_id",
+                    "intent_seq",
+                    "decision_seq",
+                    "executed",
+                    "outcome",
+                    "result_raw_sha256",
+                    "result_bytes",
+                    "result_tainted",
+                    "duration_mono_ms",
+                },
+            )
+            _require_const(payload["record_kind"], "mcp_call_receipt", f"{p_label}.record_kind")
+            call_id = _require_non_empty_str(payload["call_id"], f"{p_label}.call_id")
+            intent_seq = _require_safe_int(payload["intent_seq"], f"{p_label}.intent_seq", minimum=0)
+            decision_seq = _require_nullable_safe_int(
+                payload["decision_seq"], f"{p_label}.decision_seq", minimum=0
+            )
+            executed = _require_bool(payload["executed"], f"{p_label}.executed")
+            outcome = _require_enum(payload["outcome"], MCP_RECEIPT_OUTCOMES, f"{p_label}.outcome")
+            _require_nullable_hex64(payload["result_raw_sha256"], f"{p_label}.result_raw_sha256")
+            _require_safe_int(payload["result_bytes"], f"{p_label}.result_bytes", minimum=0)
+            _require_bool(payload["result_tainted"], f"{p_label}.result_tainted")
+            _require_safe_int(payload["duration_mono_ms"], f"{p_label}.duration_mono_ms", minimum=0)
+
+            # Cross-record invariants (ACDCR-SPEC-11 §3.3)
+            if not (0 <= intent_seq < idx):
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}.intent_seq ({intent_seq}) must satisfy 0 <= intent_seq < {idx}",
+                )
+            intent_rec = events[intent_seq]
+            if intent_rec["event_type"] != "MCP_CALL_INTENT_RECORDED":
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}.intent_seq ({intent_seq}) must reference MCP_CALL_INTENT_RECORDED",
+                )
+            if intent_rec["payload"]["call_id"] != call_id:
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}: call_id {call_id!r} does not match referenced MCP_CALL_INTENT_RECORDED",
+                )
+            if executed:
+                if decision_seq is None or not (0 <= decision_seq < idx):
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: executed MCP call requires valid prior decision_seq",
+                    )
+                dec_rec = events[decision_seq]
+                if dec_rec["event_type"] != "POLICY_DECISION_RECORDED":
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}.decision_seq ({decision_seq}) must reference POLICY_DECISION_RECORDED",
+                    )
+                dec_p = dec_rec["payload"]
+                if dec_p["call_id"] != call_id:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: decision_seq call_id mismatch",
+                    )
+                if dec_p["intent_seq"] != intent_seq:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: decision_seq intent_seq ({dec_p['intent_seq']}) != receipt intent_seq ({intent_seq})",
+                    )
+                if dec_p["decision"] != "ALLOW":
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: executed MCP call requires decision == 'ALLOW' (got {dec_p['decision']!r})",
+                    )
+                if outcome in ("blocked_pre_exec", "blocked_gate_precheck"):
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: executed MCP call cannot have blocked outcome {outcome!r}",
+                    )
+                if intent_rec["payload"]["write_class"] == "UNKNOWN":
+                    unresolved_unknown_write_seqs.append(idx)
+
+        elif ev_type == "PERSISTENT_STATE_MUTATION_EVALUATED":
+            _require_v2_payload_keys(
+                payload,
+                p_label,
+                {
+                    "record_kind",
+                    "call_id",
+                    "store_kind",
+                    "operation",
+                    "target_relpath_or_key",
+                    "write_class",
+                    "decision_seq",
+                    "decision",
+                    "executed",
+                    "taint_active",
+                    "taint_propagated",
+                    "taint_source_seqs",
+                    "pre_sha256",
+                    "post_sha256",
+                    "openat2_resolve_beneath_enforced",
+                },
+            )
+            _require_const(
+                payload["record_kind"], "persistent_state_mutation", f"{p_label}.record_kind"
+            )
+            call_id = _require_non_empty_str(payload["call_id"], f"{p_label}.call_id")
+            _require_enum(payload["store_kind"], PERSISTENT_STORE_KINDS, f"{p_label}.store_kind")
+            operation = _require_enum(
+                payload["operation"], PERSISTENT_OPERATIONS, f"{p_label}.operation"
+            )
+            _require_non_empty_str(
+                payload["target_relpath_or_key"], f"{p_label}.target_relpath_or_key"
+            )
+            write_class = _require_enum(
+                payload["write_class"], WRITE_CLASSES, f"{p_label}.write_class"
+            )
+            decision_seq = _require_nullable_safe_int(
+                payload["decision_seq"], f"{p_label}.decision_seq", minimum=0
+            )
+            decision = _require_enum(payload["decision"], POLICY_DECISIONS, f"{p_label}.decision")
+            executed = _require_bool(payload["executed"], f"{p_label}.executed")
+            _require_bool(payload["taint_active"], f"{p_label}.taint_active")
+            _require_bool(payload["taint_propagated"], f"{p_label}.taint_propagated")
+            _require_non_neg_int_list(payload["taint_source_seqs"], f"{p_label}.taint_source_seqs")
+            _require_nullable_hex64(payload["pre_sha256"], f"{p_label}.pre_sha256")
+            _require_nullable_hex64(payload["post_sha256"], f"{p_label}.post_sha256")
+            openat2_enforced = _require_bool(
+                payload["openat2_resolve_beneath_enforced"],
+                f"{p_label}.openat2_resolve_beneath_enforced",
+            )
+
+            # Cross-record invariants (ACDCR-SPEC-11 §3.3 & ACDCR-SPEC-12 SPEC-C2-006)
+            if executed and operation != "read":
+                if decision != "ALLOW":
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: executed mutation requires payload.decision == 'ALLOW'",
+                    )
+                if not openat2_enforced:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: executed mutation requires openat2_resolve_beneath_enforced == true",
+                    )
+                if decision_seq is None or not (0 <= decision_seq < idx):
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: executed mutation requires valid prior decision_seq",
+                    )
+                dec_rec = events[decision_seq]
+                if dec_rec["event_type"] != "POLICY_DECISION_RECORDED":
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}.decision_seq ({decision_seq}) must reference POLICY_DECISION_RECORDED",
+                    )
+                dec_p = dec_rec["payload"]
+                if dec_p["call_id"] != call_id or dec_p["decision"] != "ALLOW":
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: executed mutation requires matching POLICY_DECISION_RECORDED ALLOW",
+                    )
+                if write_class == "UNKNOWN":
+                    unresolved_unknown_write_seqs.append(idx)
+
+        elif ev_type == "SHELL_EXEC_EVALUATED":
+            _require_v2_payload_keys(
+                payload,
+                p_label,
+                {
+                    "record_kind",
+                    "call_id",
+                    "decision_seq",
+                    "supervisor_exec_seq",
+                    "argv_sha256",
+                    "executable_basename",
+                    "cwd_relpath",
+                    "implicit_shell_used",
+                    "env_scrubbed",
+                    "write_class",
+                    "decision",
+                    "executed",
+                    "exit_code",
+                    "stdout_sha256",
+                    "stderr_sha256",
+                    "duration_mono_ms",
+                },
+            )
+            _require_const(payload["record_kind"], "shell_exec", f"{p_label}.record_kind")
+            call_id = _require_non_empty_str(payload["call_id"], f"{p_label}.call_id")
+            decision_seq = _require_nullable_safe_int(
+                payload["decision_seq"], f"{p_label}.decision_seq", minimum=0
+            )
+            sup_seq = _require_nullable_safe_int(
+                payload["supervisor_exec_seq"], f"{p_label}.supervisor_exec_seq", minimum=0
+            )
+            _require_hex64(payload["argv_sha256"], f"{p_label}.argv_sha256")
+            _require_non_empty_str(
+                payload["executable_basename"], f"{p_label}.executable_basename"
+            )
+            _require_str(payload["cwd_relpath"], f"{p_label}.cwd_relpath")
+            _require_bool(payload["implicit_shell_used"], f"{p_label}.implicit_shell_used")
+            env_scrubbed = _require_bool(payload["env_scrubbed"], f"{p_label}.env_scrubbed")
+            write_class = _require_enum(
+                payload["write_class"], WRITE_CLASSES, f"{p_label}.write_class"
+            )
+            decision = _require_enum(payload["decision"], POLICY_DECISIONS, f"{p_label}.decision")
+            executed = _require_bool(payload["executed"], f"{p_label}.executed")
+            _require_nullable_safe_int(payload["exit_code"], f"{p_label}.exit_code")
+            _require_nullable_hex64(payload["stdout_sha256"], f"{p_label}.stdout_sha256")
+            _require_nullable_hex64(payload["stderr_sha256"], f"{p_label}.stderr_sha256")
+            _require_safe_int(payload["duration_mono_ms"], f"{p_label}.duration_mono_ms", minimum=0)
+
+            # Cross-record invariants (ACDCR-SPEC-11 §3.3 & ACDCR-SPEC-12 SPEC-C2-006)
+            if executed:
+                if not env_scrubbed:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: executed shell_exec requires env_scrubbed == true",
+                    )
+                if decision != "ALLOW":
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: executed shell_exec requires payload.decision == 'ALLOW'",
+                    )
+                if decision_seq is None or not (0 <= decision_seq < idx):
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: executed shell_exec requires valid prior decision_seq",
+                    )
+                dec_rec = events[decision_seq]
+                if dec_rec["event_type"] != "POLICY_DECISION_RECORDED":
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}.decision_seq ({decision_seq}) must reference POLICY_DECISION_RECORDED",
+                    )
+                dec_p = dec_rec["payload"]
+                if dec_p["call_id"] != call_id or dec_p["decision"] != "ALLOW":
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: executed shell_exec requires matching POLICY_DECISION_RECORDED ALLOW",
+                    )
+                if sup_seq is None or not (0 <= sup_seq < idx):
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: executed shell_exec requires valid prior supervisor_exec_seq",
+                    )
+                sup_rec = events[sup_seq]
+                if sup_rec["event_type"] != "OS_SUPERVISOR_OBSERVATION":
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}.supervisor_exec_seq ({sup_seq}) must reference OS_SUPERVISOR_OBSERVATION",
+                    )
+                sup_p = sup_rec["payload"]
+                if sup_p.get("observation_kind") != "in_slot_shell_exec":
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: supervisor_exec_seq must carry observation_kind == 'in_slot_shell_exec'",
+                    )
+                if sup_p.get("call_id") != call_id:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: supervisor_exec_seq call_id mismatch",
+                    )
+                for iso_flag in (
+                    "cgroup_isolated",
+                    "netns_isolated",
+                    "mntns_overlay_isolated",
+                    "no_new_privs",
+                    "seccomp_enforced",
+                ):
+                    if sup_p.get(iso_flag) is not True:
+                        raise VerificationError(
+                            EXIT_SCHEMA_ERROR,
+                            f"{p_label}: supervisor_exec_seq confinement assertion {iso_flag} must be true",
+                        )
+                if write_class == "UNKNOWN":
+                    unresolved_unknown_write_seqs.append(idx)
+
+        elif ev_type == "WORKSPACE_COMMIT_ATTESTED":
+            _require_v2_payload_keys(
+                payload,
+                p_label,
+                {
+                    "record_kind",
+                    "scope_id",
+                    "verified_staged_seq",
+                    "verified_staged_record_hash",
+                    "lowerdir_pre_tree_sha256",
+                    "upperdir_diff_sha256",
+                    "expected_post_tree_sha256",
+                    "write_summary",
+                    "protected_paths_violated",
+                    "attested_at_unix_ms",
+                },
+            )
+            _require_const(
+                payload["record_kind"], "workspace_commit_attestation", f"{p_label}.record_kind"
+            )
+            scope_id = _require_non_empty_str(payload["scope_id"], f"{p_label}.scope_id")
+            staged_seq = _require_safe_int(
+                payload["verified_staged_seq"], f"{p_label}.verified_staged_seq", minimum=0
+            )
+            staged_hash = _require_hex64(
+                payload["verified_staged_record_hash"], f"{p_label}.verified_staged_record_hash"
+            )
+            pre_tree = _require_hex64(
+                payload["lowerdir_pre_tree_sha256"], f"{p_label}.lowerdir_pre_tree_sha256"
+            )
+            upper_diff = _require_hex64(
+                payload["upperdir_diff_sha256"], f"{p_label}.upperdir_diff_sha256"
+            )
+            exp_post_tree = _require_hex64(
+                payload["expected_post_tree_sha256"], f"{p_label}.expected_post_tree_sha256"
+            )
+            ws = _require_write_summary(payload["write_summary"], f"{p_label}.write_summary")
+            protected_violated = _require_bool(
+                payload["protected_paths_violated"], f"{p_label}.protected_paths_violated"
+            )
+            _require_safe_int(
+                payload["attested_at_unix_ms"], f"{p_label}.attested_at_unix_ms", minimum=0
+            )
+
+            # Cross-record invariants (ACDCR-SPEC-12 SPEC-C2-006)
+            if not (0 <= staged_seq < idx):
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}.verified_staged_seq ({staged_seq}) must satisfy 0 <= verified_staged_seq < {idx}",
+                )
+            staged_rec = events[staged_seq]
+            if staged_rec["event_type"] != "OS_SUPERVISOR_OBSERVATION":
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}.verified_staged_seq ({staged_seq}) must reference OS_SUPERVISOR_OBSERVATION",
+                )
+            staged_p = staged_rec["payload"]
+            if staged_p.get("observation_kind") != "pre_commit_overlay_staged":
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}: verified_staged_seq must carry observation_kind == 'pre_commit_overlay_staged'",
+                )
+            if staged_p.get("cgroup_procs_empty") is not True:
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}: referenced pre_commit_overlay_staged must have cgroup_procs_empty == true",
+                )
+            if staged_p.get("overlay_merged_unmounted") is not True:
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}: referenced pre_commit_overlay_staged must have overlay_merged_unmounted == true",
+                )
+            if staged_p.get("scope_id") != scope_id:
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}: scope_id mismatch with referenced pre_commit_overlay_staged",
+                )
+            if (
+                staged_p.get("lowerdir_pre_tree_sha256") != pre_tree
+                or staged_p.get("upperdir_diff_sha256") != upper_diff
+                or staged_p.get("expected_post_tree_sha256") != exp_post_tree
+            ):
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}: tree/diff hash mismatch with referenced pre_commit_overlay_staged",
+                )
+            if staged_hash != staged_rec["record_hash"]:
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}: verified_staged_record_hash does not match events[{staged_seq}].record_hash",
+                )
+            if ws["unknown"] != 0:
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}: write_summary.unknown must equal 0 (got {ws['unknown']})",
+                )
+            if ws["compensated"] != ws["must_compensate"]:
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}: write_summary.compensated ({ws['compensated']}) != must_compensate ({ws['must_compensate']})",
+                )
+            if protected_violated:
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}: protected_paths_violated must be false for WORKSPACE_COMMIT_ATTESTED",
+                )
+            if unresolved_unknown_write_seqs:
+                raise VerificationError(
+                    EXIT_SCHEMA_ERROR,
+                    f"{p_label}: Unresolved UNKNOWN write(s) at seq {unresolved_unknown_write_seqs} block WORKSPACE_COMMIT_ATTESTED",
+                )
+            pending_commit_attestation_seqs.add(idx)
+
+        elif ev_type == "WORKSPACE_OVERLAY_DISPOSITION_RECORDED":
+            _require_v2_payload_keys(
+                payload,
+                p_label,
+                {
+                    "record_kind",
+                    "scope_id",
+                    "disposition",
+                    "staged_obs_seq",
+                    "commit_attestation_seq",
+                    "lowerdir_pre_tree_sha256",
+                    "lowerdir_post_tree_sha256",
+                    "upperdir_diff_sha256",
+                    "upperdir_modified_files_count",
+                    "upperdir_whiteouts_count",
+                    "lowerdir_zero_bytes_modified",
+                },
+            )
+            _require_const(
+                payload["record_kind"], "workspace_overlay_disposition", f"{p_label}.record_kind"
+            )
+            scope_id = _require_non_empty_str(payload["scope_id"], f"{p_label}.scope_id")
+            disposition = _require_enum(
+                payload["disposition"], WORKSPACE_DISPOSITIONS, f"{p_label}.disposition"
+            )
+            staged_obs_seq = _require_nullable_safe_int(
+                payload["staged_obs_seq"], f"{p_label}.staged_obs_seq", minimum=0
+            )
+            commit_att_seq = _require_nullable_safe_int(
+                payload["commit_attestation_seq"], f"{p_label}.commit_attestation_seq", minimum=0
+            )
+            pre_tree = _require_hex64(
+                payload["lowerdir_pre_tree_sha256"], f"{p_label}.lowerdir_pre_tree_sha256"
+            )
+            post_tree = _require_hex64(
+                payload["lowerdir_post_tree_sha256"], f"{p_label}.lowerdir_post_tree_sha256"
+            )
+            upper_diff = _require_hex64(
+                payload["upperdir_diff_sha256"], f"{p_label}.upperdir_diff_sha256"
+            )
+            _require_safe_int(
+                payload["upperdir_modified_files_count"],
+                f"{p_label}.upperdir_modified_files_count",
+                minimum=0,
+            )
+            _require_safe_int(
+                payload["upperdir_whiteouts_count"],
+                f"{p_label}.upperdir_whiteouts_count",
+                minimum=0,
+            )
+            zero_bytes_mod = _require_bool(
+                payload["lowerdir_zero_bytes_modified"], f"{p_label}.lowerdir_zero_bytes_modified"
+            )
+
+            # Cross-record invariants (ACDCR-SPEC-12 SPEC-C2-006)
+            if disposition == "ATOMIC_DISCARD":
+                if commit_att_seq is not None:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: ATOMIC_DISCARD requires commit_attestation_seq == null",
+                    )
+                if not zero_bytes_mod:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: ATOMIC_DISCARD requires lowerdir_zero_bytes_modified == true",
+                    )
+                if pre_tree != post_tree:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: ATOMIC_DISCARD requires lowerdir_pre_tree_sha256 == lowerdir_post_tree_sha256",
+                    )
+            else:  # VERIFIED_COMMIT
+                if current_containment_state in ("HELD", "FROZEN", "SNAPSHOTTED", "TORN_DOWN"):
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: VERIFIED_COMMIT prohibited in containment state {current_containment_state!r}",
+                    )
+                if unresolved_unknown_write_seqs:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: Unresolved UNKNOWN write(s) at seq {unresolved_unknown_write_seqs} block VERIFIED_COMMIT",
+                    )
+                if zero_bytes_mod != (pre_tree == post_tree):
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: VERIFIED_COMMIT lowerdir_zero_bytes_modified must equal (pre_tree == post_tree)",
+                    )
+                if staged_obs_seq is None or commit_att_seq is None:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: VERIFIED_COMMIT requires non-null staged_obs_seq and commit_attestation_seq",
+                    )
+                if not (0 <= staged_obs_seq < commit_att_seq < idx):
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: VERIFIED_COMMIT violates acyclic DAG 0 <= staged_obs_seq ({staged_obs_seq}) < commit_attestation_seq ({commit_att_seq}) < {idx}",
+                    )
+                att_rec = events[commit_att_seq]
+                if att_rec["event_type"] != "WORKSPACE_COMMIT_ATTESTED":
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}.commit_attestation_seq ({commit_att_seq}) must reference WORKSPACE_COMMIT_ATTESTED",
+                    )
+                att_p = att_rec["payload"]
+                if att_p["verified_staged_seq"] != staged_obs_seq:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: staged_obs_seq ({staged_obs_seq}) != commit attestation verified_staged_seq ({att_p['verified_staged_seq']})",
+                    )
+                if att_p["scope_id"] != scope_id:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: scope_id mismatch with WORKSPACE_COMMIT_ATTESTED",
+                    )
+                if (
+                    att_p["lowerdir_pre_tree_sha256"] != pre_tree
+                    or att_p["upperdir_diff_sha256"] != upper_diff
+                ):
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: lowerdir_pre_tree_sha256 or upperdir_diff_sha256 mismatch with WORKSPACE_COMMIT_ATTESTED",
+                    )
+                if att_p["expected_post_tree_sha256"] != post_tree:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: lowerdir_post_tree_sha256 != WORKSPACE_COMMIT_ATTESTED.expected_post_tree_sha256",
+                    )
+                finalized_commit_attestation_seqs.add(commit_att_seq)
+
+            latest_workspace_disposition = payload
+
         events.append(rec)
+
+    # Crash-window consistency check (ACDCR-SPEC-12 SPEC-C2-006 item 4)
+    dangling_commit_att = pending_commit_attestation_seqs - finalized_commit_attestation_seqs
+    if dangling_commit_att:
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"Dangling unfinalized WORKSPACE_COMMIT_ATTESTED record(s) at seq {sorted(dangling_commit_att)} without subsequent VERIFIED_COMMIT disposition",
+        )
 
     anchor_exact_keys = {
         "spec_version",
@@ -1415,9 +2656,13 @@ def validate_phase_c(
         "signer_key_id",
         "signature",
     }
+    if is_v2:
+        anchor_exact_keys.add("session_id")
     anchor = _require_object(anchor_raw, "chain_head", anchor_exact_keys)
-    _require_spec_version(anchor, "chain_head")
+    _require_spec_version(anchor, "chain_head", spec_version)
     _require_non_empty_str(anchor["bundle_id"], "chain_head.bundle_id")
+    if is_v2:
+        _require_non_empty_str(anchor["session_id"], "chain_head.session_id")
     _require_non_empty_str(anchor["run_id"], "chain_head.run_id")
     _require_safe_int(anchor["head_seq"], "chain_head.head_seq", minimum=0)
     _require_hex64(anchor["head_record_hash"], "chain_head.head_record_hash")
@@ -1429,129 +2674,17 @@ def validate_phase_c(
 
     attestation: dict[str, Any] | None = None
     if attestation_raw is not None:
-        att_exact_keys = {
-            "spec_version",
-            "bundle_id",
-            "run_id",
-            "verified_head_seq",
-            "verified_head_record_hash",
-            "restored_baseline_hash",
-            "baseline_created_seq",
-            "first_tainted_seq",
-            "write_summary",
-            "prior_leases_revoked",
-            "new_run_lease_id",
-            "gated_initial_actions_count",
-            "quarantined_input_hashes",
-            "attested_at_unix_ms",
-            "signer_key_id",
-            "signature",
-        }
-        att = _require_object(attestation_raw, "recovery_attestation", att_exact_keys)
-        _require_spec_version(att, "recovery_attestation")
-        _require_non_empty_str(att["bundle_id"], "recovery_attestation.bundle_id")
-        att_run_id = _require_non_empty_str(att["run_id"], "recovery_attestation.run_id")
-        _require_safe_int(att["verified_head_seq"], "recovery_attestation.verified_head_seq", minimum=0)
-        _require_hex64(att["verified_head_record_hash"], "recovery_attestation.verified_head_record_hash")
-        _require_hex64(att["restored_baseline_hash"], "recovery_attestation.restored_baseline_hash")
-        baseline_seq = _require_safe_int(
-            att["baseline_created_seq"],
-            "recovery_attestation.baseline_created_seq",
-            minimum=-1,
-        )
+        attestation = _validate_recovery_attestation(attestation_raw, spec_version)
 
-        first_tainted = att["first_tainted_seq"]
-        if first_tainted is not None:
-            tainted_seq = _require_safe_int(
-                first_tainted,
-                "recovery_attestation.first_tainted_seq",
-                minimum=0,
-            )
-            if not (baseline_seq < tainted_seq):
-                raise VerificationError(
-                    EXIT_SCHEMA_ERROR,
-                    f"recovery_attestation: baseline_created_seq ({baseline_seq}) must predate first_tainted_seq ({tainted_seq})",
-                )
-
-        ws = _require_object(
-            att["write_summary"],
-            "recovery_attestation.write_summary",
-            {"must_compensate", "compensated", "safe_to_keep", "unknown"},
-        )
-        must_comp = _require_safe_int(
-            ws["must_compensate"],
-            "recovery_attestation.write_summary.must_compensate",
-            minimum=0,
-        )
-        comp = _require_safe_int(
-            ws["compensated"],
-            "recovery_attestation.write_summary.compensated",
-            minimum=0,
-        )
-        _require_safe_int(
-            ws["safe_to_keep"],
-            "recovery_attestation.write_summary.safe_to_keep",
-            minimum=0,
-        )
-        unk = _require_safe_int(
-            ws["unknown"],
-            "recovery_attestation.write_summary.unknown",
-            minimum=0,
-        )
-
-        if unk != 0:
-            raise VerificationError(
-                EXIT_SCHEMA_ERROR,
-                f"recovery_attestation: write_summary.unknown must equal 0 (got {unk})",
-            )
-        if comp != must_comp:
-            raise VerificationError(
-                EXIT_SCHEMA_ERROR,
-                f"recovery_attestation: write_summary.compensated ({comp}) != must_compensate ({must_comp})",
-            )
-
-        revoked = _require_bool(att["prior_leases_revoked"], "recovery_attestation.prior_leases_revoked")
-        if not revoked:
-            raise VerificationError(
-                EXIT_SCHEMA_ERROR,
-                "recovery_attestation: prior_leases_revoked must be true",
-            )
-
-        new_lease = _require_non_empty_str(
-            att["new_run_lease_id"],
-            "recovery_attestation.new_run_lease_id",
-        )
-        if new_lease == att_run_id:
-            raise VerificationError(
-                EXIT_SCHEMA_ERROR,
-                "recovery_attestation: new_run_lease_id must not equal run_id",
-            )
-
-        gated_cnt = _require_safe_int(
-            att["gated_initial_actions_count"],
-            "recovery_attestation.gated_initial_actions_count",
-        )
-        if gated_cnt < 1:
-            raise VerificationError(
-                EXIT_SCHEMA_ERROR,
-                f"recovery_attestation: gated_initial_actions_count must be >= 1 (got {gated_cnt})",
-            )
-
-        q_hashes = att["quarantined_input_hashes"]
-        if not isinstance(q_hashes, list):
-            raise VerificationError(
-                EXIT_SCHEMA_ERROR,
-                "recovery_attestation.quarantined_input_hashes: Must be an array",
-            )
-        for q_idx, qh in enumerate(q_hashes):
-            _require_hex64(qh, f"recovery_attestation.quarantined_input_hashes[{q_idx}]")
-
-        _require_safe_int(att["attested_at_unix_ms"], "recovery_attestation.attested_at_unix_ms", minimum=0)
-        _require_non_empty_str(att["signer_key_id"], "recovery_attestation.signer_key_id")
-        _require_hex128(att["signature"], "recovery_attestation.signature")
-        attestation = att
-
-    return trust_store, manifest, events, anchor, attestation, saw_recovered_transition
+    return (
+        trust_store,
+        manifest,
+        events,
+        anchor,
+        attestation,
+        saw_recovered_transition,
+        latest_workspace_disposition,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1568,20 +2701,42 @@ def compute_record_hash(record: dict[str, Any]) -> str:
 
 
 def validate_phase_d(manifest: dict[str, Any], events: list[dict[str, Any]]) -> None:
-    """Execute Phase D — Sequence, Run-ID & Hash-Chain Verification (Exit 12)."""
+    """Execute Phase D — Sequence, Identity & Hash-Chain Verification (Exit 12)."""
     if len(events) < 1:
         raise VerificationError(
             EXIT_SEQUENCE_OR_CHAIN_ERROR,
             "events.jcs.ndjson must contain at least one EvidenceRecord",
         )
 
+    is_v2 = manifest["spec_version"] == SPEC_VERSION_V2
     expected_run_id = manifest["run_id"]
+    expected_session_id = manifest.get("session_id")
+    expected_slot_id = manifest.get("slot_id")
+    expected_agent_id = manifest["agent_id"]
+    reached_recovered = False
+
     for idx, rec in enumerate(events):
         if rec["run_id"] != expected_run_id:
             raise VerificationError(
                 EXIT_SEQUENCE_OR_CHAIN_ERROR,
                 f"events[{idx}]: run_id {rec['run_id']!r} != manifest.run_id {expected_run_id!r}",
             )
+        if is_v2:
+            if rec["session_id"] != expected_session_id:
+                raise VerificationError(
+                    EXIT_SEQUENCE_OR_CHAIN_ERROR,
+                    f"events[{idx}]: session_id {rec['session_id']!r} != manifest.session_id {expected_session_id!r}",
+                )
+            if rec["slot_id"] != expected_slot_id:
+                raise VerificationError(
+                    EXIT_SEQUENCE_OR_CHAIN_ERROR,
+                    f"events[{idx}]: slot_id {rec['slot_id']!r} != manifest.slot_id {expected_slot_id!r}",
+                )
+            if not reached_recovered and rec["agent_id"] != expected_agent_id:
+                raise VerificationError(
+                    EXIT_SEQUENCE_OR_CHAIN_ERROR,
+                    f"events[{idx}]: pre-RECOVERED agent_id {rec['agent_id']!r} != manifest.agent_id {expected_agent_id!r}",
+                )
         if rec["seq"] != idx:
             raise VerificationError(
                 EXIT_SEQUENCE_OR_CHAIN_ERROR,
@@ -1599,6 +2754,11 @@ def validate_phase_d(manifest: dict[str, Any], events: list[dict[str, Any]]) -> 
                 EXIT_SEQUENCE_OR_CHAIN_ERROR,
                 f"events[{idx}]: Computed record_hash mismatch at seq {idx}",
             )
+        if (
+            rec["event_type"] == "CONTAINMENT_STATE_TRANSITION"
+            and rec["payload"].get("to_state") == "RECOVERED"
+        ):
+            reached_recovered = True
 
 
 # ---------------------------------------------------------------------------
@@ -1710,12 +2870,22 @@ def validate_phase_f(
     anchor: dict[str, Any],
     attestation: dict[str, Any] | None,
     saw_recovered_transition: bool,
+    latest_workspace_disposition: dict[str, Any] | None = None,
+    verified_blobs: dict[str, tuple[int, str]] | None = None,
 ) -> None:
-    """Execute Phase F — External Anchor & Recovery Chain-Head Binding (Exit 14)."""
+    """Execute Phase F — External Anchor, Recovery & Offline Blob Binding (Exit 14)."""
+    is_v2 = manifest["spec_version"] == SPEC_VERSION_V2
+    blobs_map = verified_blobs if verified_blobs is not None else {}
+
     if anchor["bundle_id"] != manifest["bundle_id"]:
         raise VerificationError(
             EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
             f"chain_head.bundle_id ({anchor['bundle_id']!r}) != manifest.bundle_id ({manifest['bundle_id']!r})",
+        )
+    if is_v2 and anchor["session_id"] != manifest["session_id"]:
+        raise VerificationError(
+            EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
+            f"chain_head.session_id ({anchor['session_id']!r}) != manifest.session_id ({manifest['session_id']!r})",
         )
     if anchor["run_id"] != manifest["run_id"]:
         raise VerificationError(
@@ -1754,10 +2924,20 @@ def validate_phase_f(
                 EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
                 "recovery_attestation.bundle_id does not match anchor.bundle_id",
             )
+        if is_v2 and attestation["session_id"] != anchor["session_id"]:
+            raise VerificationError(
+                EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
+                "recovery_attestation.session_id does not match anchor.session_id",
+            )
         if attestation["run_id"] != anchor["run_id"]:
             raise VerificationError(
                 EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
                 "recovery_attestation.run_id does not match anchor.run_id",
+            )
+        if is_v2 and attestation["slot_id"] != manifest["slot_id"]:
+            raise VerificationError(
+                EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
+                "recovery_attestation.slot_id does not match manifest.slot_id",
             )
         if attestation["verified_head_seq"] != anchor["head_seq"]:
             raise VerificationError(
@@ -1774,6 +2954,47 @@ def validate_phase_f(
                 EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
                 f"recovery_attestation.baseline_created_seq ({attestation['baseline_created_seq']}) must be < anchor.head_seq ({anchor['head_seq']})",
             )
+        if is_v2 and latest_workspace_disposition is not None:
+            expected_disp_hash = latest_workspace_disposition["lowerdir_post_tree_sha256"]
+            if attestation["workspace_disposition_sha256"] != expected_disp_hash:
+                raise VerificationError(
+                    EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
+                    "recovery_attestation.workspace_disposition_sha256 does not match latest workspace disposition lowerdir_post_tree_sha256",
+                )
+
+    # SPEC-V2-ENV-004 Phase F: verify every present blob matches its <hex64>.bin digest
+    for expected_sha256, (_actual_size, computed_sha256) in blobs_map.items():
+        if computed_sha256 != expected_sha256:
+            raise VerificationError(
+                EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
+                f"Blob blobs/sha256/{expected_sha256}.bin SHA-256 mismatch (computed {computed_sha256})",
+            )
+
+    # SPEC-V2-ENV-004 Phase F: verify every EvidenceRecord.payload.blobs_present reference
+    if is_v2:
+        for idx, rec in enumerate(events):
+            blobs_present = rec["payload"].get("blobs_present")
+            if not blobs_present:
+                continue
+            for bref in blobs_present:
+                h = bref["sha256"]
+                sz = bref["size_bytes"]
+                if h not in blobs_map:
+                    raise VerificationError(
+                        EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
+                        f"events[{idx}]: Declared blob blobs/sha256/{h}.bin missing from bundle",
+                    )
+                actual_size, computed_sha256 = blobs_map[h]
+                if actual_size != sz:
+                    raise VerificationError(
+                        EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
+                        f"events[{idx}]: Declared blob {h}.bin size_bytes ({sz}) != actual size ({actual_size})",
+                    )
+                if computed_sha256 != h:
+                    raise VerificationError(
+                        EXIT_ANCHOR_OR_ATTESTATION_MISMATCH,
+                        f"events[{idx}]: Declared blob {h}.bin SHA-256 mismatch",
+                    )
 
 
 # ---------------------------------------------------------------------------
@@ -1855,14 +3076,192 @@ def _read_file_bounded(
         ) from exc
 
 
+def _discover_and_validate_blobs_phase_a(bundle_dir: str) -> list[tuple[str, str]]:
+    """Validate `<bundle>/blobs/` tree and regular non-symlink blob descriptors in Phase A (`Exit 2`)."""
+    import stat
+
+    blobs_dir = os.path.join(bundle_dir, "blobs")
+    try:
+        blobs_st = os.lstat(blobs_dir)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise VerificationError(
+            EXIT_CLI_USAGE_ERROR,
+            f"Unable to inspect blobs directory {blobs_dir}: {exc}",
+        ) from exc
+
+    if stat.S_ISLNK(blobs_st.st_mode) or not stat.S_ISDIR(blobs_st.st_mode):
+        raise VerificationError(
+            EXIT_CLI_USAGE_ERROR,
+            f"<bundle>/blobs must be a real non-symlink directory: {blobs_dir}",
+        )
+
+    try:
+        top_entries = sorted(os.listdir(blobs_dir))
+    except OSError as exc:
+        raise VerificationError(
+            EXIT_CLI_USAGE_ERROR,
+            f"Unable to list blobs directory {blobs_dir}: {exc}",
+        ) from exc
+
+    for name in top_entries:
+        if name != "sha256":
+            raise VerificationError(
+                EXIT_CLI_USAGE_ERROR,
+                f"Unexpected entry {name!r} inside <bundle>/blobs (only 'sha256' permitted)",
+            )
+
+    if not top_entries:
+        return []
+
+    sha256_dir = os.path.join(blobs_dir, "sha256")
+    try:
+        sha256_st = os.lstat(sha256_dir)
+    except OSError as exc:
+        raise VerificationError(
+            EXIT_CLI_USAGE_ERROR,
+            f"Unable to inspect blobs/sha256 directory {sha256_dir}: {exc}",
+        ) from exc
+
+    if stat.S_ISLNK(sha256_st.st_mode) or not stat.S_ISDIR(sha256_st.st_mode):
+        raise VerificationError(
+            EXIT_CLI_USAGE_ERROR,
+            f"<bundle>/blobs/sha256 must be a real non-symlink directory: {sha256_dir}",
+        )
+
+    try:
+        blob_entries = sorted(os.listdir(sha256_dir))
+    except OSError as exc:
+        raise VerificationError(
+            EXIT_CLI_USAGE_ERROR,
+            f"Unable to list blobs/sha256 directory {sha256_dir}: {exc}",
+        ) from exc
+
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    validated: list[tuple[str, str]] = []
+    for entry_name in blob_entries:
+        if not BLOB_FILENAME_RE.match(entry_name):
+            raise VerificationError(
+                EXIT_CLI_USAGE_ERROR,
+                f"Invalid blob filename {entry_name!r} in <bundle>/blobs/sha256/ (expected <hex64>.bin)",
+            )
+        blob_path = os.path.join(sha256_dir, entry_name)
+        try:
+            st = os.lstat(blob_path)
+        except OSError as exc:
+            raise VerificationError(
+                EXIT_CLI_USAGE_ERROR,
+                f"Unable to stat blob {blob_path}: {exc}",
+            ) from exc
+
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise VerificationError(
+                EXIT_CLI_USAGE_ERROR,
+                f"Blob must be a regular non-symlink file: {blob_path}",
+            )
+
+        try:
+            fd = os.open(blob_path, open_flags)
+            try:
+                fd_st = os.fstat(fd)
+                if not stat.S_ISREG(fd_st.st_mode):
+                    raise VerificationError(
+                        EXIT_CLI_USAGE_ERROR,
+                        f"Blob descriptor is not a regular file: {blob_path}",
+                    )
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise VerificationError(
+                EXIT_CLI_USAGE_ERROR,
+                f"Unable to open blob {blob_path}: {exc}",
+            ) from exc
+
+        validated.append((entry_name[:-4], blob_path))
+
+    return validated
+
+
+def _stream_hash_blobs_phase_b(
+    validated_blobs: list[tuple[str, str]],
+) -> dict[str, tuple[int, str]]:
+    """Stream-read blobs in 64 KiB chunks enforcing 64 MiB/blob & 256 MiB/bundle caps (`Exit 10`)."""
+    import stat
+
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    results: dict[str, tuple[int, str]] = {}
+    total_blob_bytes = 0
+
+    for expected_sha256, blob_path in validated_blobs:
+        try:
+            fd = os.open(blob_path, open_flags)
+        except OSError as exc:
+            raise VerificationError(
+                EXIT_CLI_USAGE_ERROR,
+                f"Unable to open blob {blob_path} in Phase B: {exc}",
+            ) from exc
+        try:
+            fd_st = os.fstat(fd)
+            if not stat.S_ISREG(fd_st.st_mode):
+                raise VerificationError(
+                    EXIT_CLI_USAGE_ERROR,
+                    f"Blob descriptor is not a regular file: {blob_path}",
+                )
+            hasher = hashlib.sha256()
+            blob_size = 0
+            while True:
+                remaining_blob = (MAX_BLOB_BYTES + 1) - blob_size
+                remaining_total = (MAX_BUNDLE_BLOBS_TOTAL_BYTES + 1) - total_blob_bytes
+                to_read = min(BLOB_READ_CHUNK_BYTES, remaining_blob, remaining_total)
+                if to_read <= 0:
+                    break
+                chunk = os.read(fd, to_read)
+                if not chunk:
+                    break
+                n = len(chunk)
+                blob_size += n
+                total_blob_bytes += n
+                if blob_size > MAX_BLOB_BYTES:
+                    raise VerificationError(
+                        EXIT_JCS_ERROR,
+                        f"Blob {expected_sha256}.bin exceeds MAX_BLOB_BYTES ({MAX_BLOB_BYTES})",
+                    )
+                if total_blob_bytes > MAX_BUNDLE_BLOBS_TOTAL_BYTES:
+                    raise VerificationError(
+                        EXIT_JCS_ERROR,
+                        f"Aggregate bundle blobs exceed MAX_BUNDLE_BLOBS_TOTAL_BYTES ({MAX_BUNDLE_BLOBS_TOTAL_BYTES})",
+                    )
+                hasher.update(chunk)
+            results[expected_sha256] = (blob_size, hasher.hexdigest())
+        except OSError as exc:
+            raise VerificationError(
+                EXIT_CLI_USAGE_ERROR,
+                f"Unable to read blob {blob_path}: {exc}",
+            ) from exc
+        finally:
+            os.close(fd)
+
+    return results
+
+
 def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
     """Run Phases A through F strictly in normative order and return (exit_code, result_dict)."""
-    import io
     import stat
 
     parser = _CleanRoomArgumentParser(
         prog="acdcr-verify",
-        description="ACDCR v0.1-draft+a2 offline evidence bundle verifier",
+        description="ACDCR v0.1-draft+a2 & v0.2-draft offline evidence bundle verifier",
         allow_abbrev=False,
     )
     parser.add_argument("--bundle", required=True, help="Path to evidence bundle directory")
@@ -1876,7 +3275,7 @@ def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
     # -----------------------------------------------------------------------
     # Phase A — CLI Arguments, Symlink Rejection & Regular-File Validation (Exit 2 / Exit 14)
     # Bounded `LIMIT + 1` reads prevent unbounded RAM allocation on multi-GB files
-    # while checking existence/openability and SPEC-CLI-006 on all inputs prior to Phase B.
+    # while checking existence/openability and SPEC-CLI-006 / SPEC-V2-ENV-004 prior to Phase B.
     # -----------------------------------------------------------------------
     bundle_dir = args.bundle
     try:
@@ -1932,6 +3331,8 @@ def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
                 "recovery_attestation.jcs.json",
             )
 
+    validated_blob_paths = _discover_and_validate_blobs_phase_a(bundle_dir)
+
     anchor_path = args.anchor if args.anchor is not None else os.path.join(bundle_dir, "chain_head.jcs.json")
     raw_anchor = _read_file_bounded(
         anchor_path,
@@ -1942,7 +3343,8 @@ def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
 
     # -----------------------------------------------------------------------
     # Phase B — Restricted-JCS Parse, Resource Bounds & Wire-Canonicality (Exit 10)
-    # Order: trust_store, manifest, events (stream + line-by-line), chain_head, recovery_attestation
+    # Order: trust_store, manifest, events (stream + line-by-line), chain_head,
+    # recovery_attestation, plus O(1)-memory streaming size/hash over blobs/sha256/*.bin
     # -----------------------------------------------------------------------
     trust_store_parsed = parse_and_verify_wire_jcs_bytes(raw_trust_store, "trust_store.jcs.json")
     manifest_parsed = parse_and_verify_wire_jcs_bytes(raw_manifest, "manifest.jcs.json")
@@ -1954,11 +3356,20 @@ def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
             raw_attestation,
             "recovery_attestation.jcs.json",
         )
+    verified_blobs = _stream_hash_blobs_phase_b(validated_blob_paths)
 
     # -----------------------------------------------------------------------
     # Phase C — Schema, Type & Security Invariant Validation (Exit 11)
     # -----------------------------------------------------------------------
-    trust_store, manifest, events, anchor, attestation, saw_recovered = validate_phase_c(
+    (
+        trust_store,
+        manifest,
+        events,
+        anchor,
+        attestation,
+        saw_recovered,
+        latest_workspace_disposition,
+    ) = validate_phase_c(
         trust_store_parsed,
         manifest_parsed,
         events_parsed,
@@ -1967,7 +3378,7 @@ def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
     )
 
     # -----------------------------------------------------------------------
-    # Phase D — Sequence, Run-ID & Hash-Chain Verification (Exit 12)
+    # Phase D — Sequence, Identity & Hash-Chain Verification (Exit 12)
     # -----------------------------------------------------------------------
     validate_phase_d(manifest, events)
 
@@ -1977,11 +3388,20 @@ def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
     validate_phase_e(trust_store, events, anchor, attestation)
 
     # -----------------------------------------------------------------------
-    # Phase F — External Anchor & Recovery Chain-Head Binding (Exit 14)
+    # Phase F — External Anchor, Recovery & Offline Blob Binding (Exit 14)
     # Note: raw_events came from _read_file_bounded(MAX_ENCODED_NDJSON_BYTES + 1) and passed
     # Phase B (<= MAX_ENCODED_NDJSON_BYTES), so it equals the complete file byte-for-byte.
     # -----------------------------------------------------------------------
-    validate_phase_f(manifest, events, raw_events, anchor, attestation, saw_recovered)
+    validate_phase_f(
+        manifest,
+        events,
+        raw_events,
+        anchor,
+        attestation,
+        saw_recovered,
+        latest_workspace_disposition=latest_workspace_disposition,
+        verified_blobs=verified_blobs,
+    )
 
     summary: dict[str, Any] = {
         "bundle_id": manifest["bundle_id"],
