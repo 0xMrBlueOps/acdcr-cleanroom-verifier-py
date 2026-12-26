@@ -175,10 +175,10 @@ CONTAINMENT_RANKS: dict[str, int] = {
     "RECOVERED": 6,
 }
 
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
-BLOB_FILENAME_RE = re.compile(r"^[0-9a-f]{64}\.bin$")
-SAFE_INT_TOKEN_RE = re.compile(r"^(?:0|-?[1-9][0-9]*)$")
+HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+HEX128_RE = re.compile(r"\A[0-9a-f]{128}\Z")
+BLOB_FILENAME_RE = re.compile(r"\A[0-9a-f]{64}\.bin\Z")
+SAFE_INT_TOKEN_RE = re.compile(r"\A(?:0|-?[1-9][0-9]*)\Z")
 SAFE_STR_CHUNK_RE = re.compile(r'[^\x00-\x1f"\\]+')
 NEEDS_ESCAPE_OR_SURROGATE_RE = re.compile(r'[\x00-\x1f"\\\ud800-\udfff]')
 NUMBER_STOP_CHARS = frozenset({" ", "\t", "\n", "\r", ",", "]", "}"})
@@ -1121,6 +1121,15 @@ def validate_ed25519_public_key(
     public_key_hex: str,
 ) -> ValidatedPublicKey:
     """Validate public key per SPEC-SIG-002 (Phase E)."""
+    if (
+        not isinstance(public_key_hex, str)
+        or any(ch in " \t\n\r\v\f" for ch in public_key_hex)
+        or HEX64_RE.fullmatch(public_key_hex) is None
+    ):
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"Trust key {key_id!r} public_key_hex must be a 64-character lowercase hex string without whitespace",
+        )
     pub_bytes = bytes.fromhex(public_key_hex)
     pt = _ed25519_decompress(pub_bytes)
     if pt is None:
@@ -1152,6 +1161,15 @@ def validate_ed25519_public_key(
 
 def verify_ed25519_strict(key: ValidatedPublicKey, sig_hex: str, message: bytes, context: str) -> None:
     """Verify strict non-malleable Ed25519 signature per SPEC-SIG-002."""
+    if (
+        not isinstance(sig_hex, str)
+        or any(ch in " \t\n\r\v\f" for ch in sig_hex)
+        or HEX128_RE.fullmatch(sig_hex) is None
+    ):
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{context}: signature must be a 128-character lowercase hex string without whitespace",
+        )
     sig_bytes = bytes.fromhex(sig_hex)
     if len(sig_bytes) != 64:
         raise VerificationError(
@@ -1356,7 +1374,7 @@ def _require_nullable_safe_int(val: Any, field_label: str, minimum: int | None =
 
 
 def _require_hex64(val: Any, field_label: str) -> str:
-    if not isinstance(val, str) or not HEX64_RE.match(val):
+    if not isinstance(val, str) or HEX64_RE.fullmatch(val) is None:
         raise VerificationError(
             EXIT_SCHEMA_ERROR,
             f"{field_label}: Must be a 64-character lowercase hex string",
@@ -1371,7 +1389,7 @@ def _require_nullable_hex64(val: Any, field_label: str) -> str | None:
 
 
 def _require_hex128(val: Any, field_label: str) -> str:
-    if not isinstance(val, str) or not HEX128_RE.match(val):
+    if not isinstance(val, str) or HEX128_RE.fullmatch(val) is None:
         raise VerificationError(
             EXIT_SCHEMA_ERROR,
             f"{field_label}: Must be a 128-character lowercase hex string",

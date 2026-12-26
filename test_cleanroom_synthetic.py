@@ -945,6 +945,63 @@ class TestOfficialConformanceSuite(unittest.TestCase):
                     self.assertEqual(jcs_text, item["expected_tree_jcs"], f"{vid}: JCS mismatch")
                     self.assertEqual(digest, item["expected_tree_sha256"], f"{vid}: SHA-256 mismatch")
 
+    def test_v021_parity_rejects_trailing_newline_hex_and_orig_seq_ge_idx(self) -> None:
+        import shutil
+        # 1. Trailing-newline and whitespace hex strings MUST be rejected by regexes & crypto helpers
+        for bad64 in ("a" * 64 + "\n", "a" * 64 + "\r", " " + "a" * 64, "a" * 32 + " " + "a" * 32):
+            with self.assertRaises(verifier.VerificationError) as cm:
+                verifier._require_hex64(bad64, "test.hex64")
+            self.assertEqual(cm.exception.exit_code, verifier.EXIT_SCHEMA_ERROR)
+            with self.assertRaises(verifier.VerificationError) as cm2:
+                verifier.validate_ed25519_public_key("k1", "broker_gateway", False, bad64)
+            self.assertEqual(cm2.exception.exit_code, verifier.EXIT_SCHEMA_ERROR)
+
+        for bad128 in ("b" * 128 + "\n", "b" * 128 + "\r\n", " " + "b" * 128):
+            with self.assertRaises(verifier.VerificationError) as cm:
+                verifier._require_hex128(bad128, "test.hex128")
+            self.assertEqual(cm.exception.exit_code, verifier.EXIT_SCHEMA_ERROR)
+
+        # 2. Mutating a valid v0.2 bundle with trailing-\n public_key_hex or originating_llm_seq >= idx
+        #    MUST fail Phase C with EXIT_SCHEMA_ERROR (11)
+        spec_dir = _locate_spec_dir()
+        src = spec_dir / "conformance" / "v0.2" / "bundles" / "pos-v2-02-verified-commit-acyclic-dag-and-blobs"
+        with tempfile.TemporaryDirectory(prefix="acdcr_py_v021_parity_") as td:
+            # Case A: trailing \n inside trust_store public_key_hex (wire-canonical JCS "\n" escape)
+            b_hex = Path(td) / "trailing_nl_hex"
+            shutil.copytree(src, b_hex)
+            ts_doc = json.loads((b_hex / "trust_store.jcs.json").read_text(encoding="utf-8"))
+            ts_doc["keys"][0]["public_key_hex"] = ts_doc["keys"][0]["public_key_hex"] + "\n"
+            (b_hex / "trust_store.jcs.json").write_bytes(
+                json.dumps(ts_doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            )
+            with self.assertRaises(verifier.VerificationError) as cm_hex:
+                verifier.verify_cli_pipeline(
+                    ["--bundle", str(b_hex), "--trust-store", str(b_hex / "trust_store.jcs.json"), "--json"]
+                )
+            self.assertEqual(cm_hex.exception.exit_code, verifier.EXIT_SCHEMA_ERROR)
+
+            # Case B: MCP_CALL_INTENT_RECORDED with originating_llm_seq == idx
+            b_orig = Path(td) / "orig_seq_eq_idx"
+            shutil.copytree(src, b_orig)
+            ev_lines = (b_orig / "events.jcs.ndjson").read_text(encoding="utf-8").splitlines()
+            mutated = False
+            new_lines = []
+            for idx, line in enumerate(ev_lines):
+                rec = json.loads(line)
+                if rec.get("event_type") == "MCP_CALL_INTENT_RECORDED" and not mutated:
+                    rec["payload"]["originating_llm_seq"] = idx
+                    mutated = True
+                new_lines.append(
+                    json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                )
+            self.assertTrue(mutated, "expected MCP_CALL_INTENT_RECORDED in pos-v2-02")
+            (b_orig / "events.jcs.ndjson").write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            with self.assertRaises(verifier.VerificationError) as cm_orig:
+                verifier.verify_cli_pipeline(
+                    ["--bundle", str(b_orig), "--trust-store", str(b_orig / "trust_store.jcs.json"), "--json"]
+                )
+            self.assertEqual(cm_orig.exception.exit_code, verifier.EXIT_SCHEMA_ERROR)
+
 
 if __name__ == "__main__":
     unittest.main()
