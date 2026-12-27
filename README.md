@@ -2,7 +2,7 @@
 
 Independent clean-room Python implementation of the standalone zero-network ACDCR evidence bundle verifier (`acdcr_verify_cleanroom.py`), authored strictly from the normative specifications in [`acdcr-spec`](https://github.com/0xMrBlueOps/acdcr-spec) with **zero shared code** from the Rust reference implementation ([`acdcr`](https://github.com/0xMrBlueOps/acdcr)).
 
-**Differential Parity:** **`105/105`** (`72/72` `v0.1-draft` + `33/33` `v0.2-draft`, `0` divergences against Rust `acdcr-verify`) + **`5/5`** `ACDCR-TREE-V2\x00` canonical tree-hash vectors + **`4/4`** live POSIX blob safety probes (`23/23` unit & conformance tests passing).  
+**Differential Parity:** **`105/105`** (`72/72` `v0.1-draft` + `33/33` `v0.2-draft`, `0` divergences against Rust `acdcr-verify`) + **`5/5`** `ACDCR-TREE-V2\x00` canonical tree-hash vectors + **`4/4`** live POSIX blob safety probes (`24/24` unit & conformance tests passing).  
 **Sibling Repositories:** [`acdcr`](https://github.com/0xMrBlueOps/acdcr) | [`acdcr-spec`](https://github.com/0xMrBlueOps/acdcr-spec) | [`acdcr-adapters`](https://github.com/0xMrBlueOps/acdcr-adapters)  
 **License:** `Apache-2.0` ([`LICENSE`](LICENSE))
 
@@ -38,7 +38,7 @@ Includes standalone `compute_canonical_tree_v2()` implementing `ACDCR-TREE-V2\x0
 
 ---
 
-## Running Clean-Room Unit & Conformance Tests (`23/23`)
+## Running Clean-Room Unit & Conformance Tests (`24/24`)
 
 ```bash
 python3 -m unittest discover -s . -p "test_cleanroom_synthetic.py" -v
