@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Independent clean-room offline verifier (`acdcr-verify`) for ACDCR v0.1-draft+a2 & v0.2-draft.
+"""Independent clean-room offline verifier (`acdcr-verify`) for ACDCR v0.1-draft+a2, v0.2-draft & v0.3-draft.
 
 Implemented strictly from the normative specifications:
   - ACDCR-SPEC-00: Architecture, Dual-Plane Threat Model & V1/V2 Roadmap
@@ -9,7 +9,8 @@ Implemented strictly from the normative specifications:
   - ACDCR-SPEC-03 (v0.1-draft+a2 / RFC-0001..0002): `acdcr-verify` Offline Verification CLI
   - ACDCR-SPEC-11 (v0.2-draft / RFC-0010): Live Runtime Wrapper, Streaming Broker & V2 Offline Verification
   - ACDCR-SPEC-12 (v0.2-draft / RFC-0010): Class 2 Persistent-State, OverlayFS, ACDCR-TREE-V2 & Recovery
-  - acdcr-evidence-bundle.schema.json (v0.1-draft & v0.2-draft)
+  - ACDCR-SPEC-13 (v0.3-draft / RFC-0012): Pre-Commit Interactive Diff Review, Quarantine & Broker Parity
+  - acdcr-evidence-bundle.schema.json (v0.1-draft, v0.2-draft & v0.3-draft)
 
 Operates completely offline using only local filesystem inputs, bounded `LIMIT + 1`
 file reads, O(1)-memory streaming blob checks, and iterative non-recursive heap-stack
@@ -35,6 +36,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 SPEC_VERSION_V1 = "acdcr-spec/v0.1-draft"
 SPEC_VERSION_V2 = "acdcr-spec/v0.2-draft"
+SPEC_VERSION_V3 = "acdcr-spec/v0.3-draft"
 SPEC_VERSION = SPEC_VERSION_V1
 
 MIN_SAFE_INT = -9007199254740991  # -(2^53 - 1)
@@ -164,6 +166,20 @@ PERSISTENT_OPERATIONS: frozenset[str] = frozenset({
     "upsert",
 })
 WORKSPACE_DISPOSITIONS: frozenset[str] = frozenset({"ATOMIC_DISCARD", "VERIFIED_COMMIT"})
+REVIEW_DECISIONS: frozenset[str] = frozenset({
+    "HUMAN_APPROVED",
+    "AUTO_COMMIT",
+    "HUMAN_REJECTED",
+})
+VERIFIED_REVIEW_DECISIONS: frozenset[str] = frozenset({
+    "HUMAN_APPROVED",
+    "AUTO_COMMIT",
+})
+REVIEW_POLICY_SOURCES: frozenset[str] = frozenset({
+    "DEFAULT_INTERACTIVE",
+    "CLI_AUTO_COMMIT",
+    "HOST_GLOBAL_CONFIG",
+})
 
 CONTAINMENT_RANKS: dict[str, int] = {
     "INIT": 0,
@@ -178,6 +194,9 @@ CONTAINMENT_RANKS: dict[str, int] = {
 HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 HEX128_RE = re.compile(r"\A[0-9a-f]{128}\Z")
 BLOB_FILENAME_RE = re.compile(r"\A[0-9a-f]{64}\.bin\Z")
+RFC3339_UTC_RE = re.compile(
+    r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{3}))?Z\Z"
+)
 SAFE_INT_TOKEN_RE = re.compile(r"\A(?:0|-?[1-9][0-9]*)\Z")
 SAFE_STR_CHUNK_RE = re.compile(r'[^\x00-\x1f"\\]+')
 NEEDS_ESCAPE_OR_SURROGATE_RE = re.compile(r'[\x00-\x1f"\\\ud800-\udfff]')
@@ -1397,6 +1416,39 @@ def _require_hex128(val: Any, field_label: str) -> str:
     return val
 
 
+def _require_rfc3339_utc_timestamp(val: Any, field_label: str) -> str:
+    if not isinstance(val, str):
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{field_label}: Must be an RFC 3339 UTC timestamp string",
+        )
+    m = RFC3339_UTC_RE.fullmatch(val)
+    if m is None:
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{field_label}: Invalid RFC 3339 UTC timestamp {val!r}",
+        )
+    year = int(m.group(1))
+    month = int(m.group(2))
+    day = int(m.group(3))
+    hour = int(m.group(4))
+    minute = int(m.group(5))
+    second = int(m.group(6))
+    if not (1 <= year <= 9999) or not (1 <= month <= 12):
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{field_label}: Invalid calendar date in RFC 3339 UTC timestamp {val!r}",
+        )
+    is_leap = (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+    max_days = (31, 29 if is_leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    if not (1 <= day <= max_days[month - 1]) or hour > 23 or minute > 59 or second > 59:
+        raise VerificationError(
+            EXIT_SCHEMA_ERROR,
+            f"{field_label}: Out-of-range date/time in RFC 3339 UTC timestamp {val!r}",
+        )
+    return val
+
+
 def _require_enum(val: Any, allowed: frozenset[str], field_label: str) -> str:
     if not isinstance(val, str) or val not in allowed:
         raise VerificationError(
@@ -1584,7 +1636,7 @@ def _validate_recovery_attestation(
     attestation_raw: Any,
     expected_version: str,
 ) -> dict[str, Any]:
-    is_v2 = expected_version == SPEC_VERSION_V2
+    is_v2 = expected_version in (SPEC_VERSION_V2, SPEC_VERSION_V3)
     att_exact_keys = {
         "spec_version",
         "bundle_id",
@@ -1708,15 +1760,16 @@ def validate_phase_c(
     bool,
     dict[str, Any] | None,
 ]:
-    """Execute Phase C — Dual-Version Dispatch, Schema, Type & Security Invariant Validation (Exit 11)."""
+    """Execute Phase C — Multi-Version Dispatch, Schema, Type & Security Invariant Validation (Exit 11)."""
     manifest_probe = _require_object(manifest_raw, "manifest")
     spec_version = manifest_probe.get("spec_version")
-    if spec_version not in (SPEC_VERSION_V1, SPEC_VERSION_V2):
+    if spec_version not in (SPEC_VERSION_V1, SPEC_VERSION_V2, SPEC_VERSION_V3):
         raise VerificationError(
             EXIT_SCHEMA_ERROR,
             f"manifest: Unrecognized or missing spec_version {spec_version!r}",
         )
-    is_v2 = spec_version == SPEC_VERSION_V2
+    is_v2 = spec_version in (SPEC_VERSION_V2, SPEC_VERSION_V3)
+    is_v3 = spec_version == SPEC_VERSION_V3
 
     trust_store = _validate_trust_store(trust_store_raw, spec_version)
 
@@ -1747,6 +1800,7 @@ def validate_phase_c(
     pending_commit_attestation_seqs: set[int] = set()
     finalized_commit_attestation_seqs: set[int] = set()
     latest_workspace_disposition: dict[str, Any] | None = None
+    active_commit_review_policy: dict[str, Any] | None = None
 
     allowed_event_types = V2_EVENT_TYPES if is_v2 else V1_EVENT_TYPES
     record_exact_keys = {
@@ -1857,6 +1911,42 @@ def validate_phase_c(
                     f"{r_label}: SHADOW_SINK_EXCHANGE prohibited in containment state {current_containment_state!r}",
                 )
 
+        elif is_v3 and ev_type == "CAPABILITY_CONTRACT_BOUND":
+            for req_k in ("contract_id", "ruleset_hash"):
+                if req_k not in payload:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: Missing required CAPABILITY_CONTRACT_BOUND field {req_k!r}",
+                    )
+            _require_non_empty_str(payload["contract_id"], f"{p_label}.contract_id")
+            _require_hex64(payload["ruleset_hash"], f"{p_label}.ruleset_hash")
+            if "commit_review_policy" in payload:
+                pol_label = f"{p_label}.commit_review_policy"
+                pol = _require_object(
+                    payload["commit_review_policy"],
+                    pol_label,
+                    {
+                        "allow_auto_commit",
+                        "require_human_approval_above_bytes",
+                        "require_human_approval_above_files",
+                    },
+                )
+                active_commit_review_policy = {
+                    "allow_auto_commit": _require_bool(
+                        pol["allow_auto_commit"], f"{pol_label}.allow_auto_commit"
+                    ),
+                    "require_human_approval_above_bytes": _require_nullable_safe_int(
+                        pol["require_human_approval_above_bytes"],
+                        f"{pol_label}.require_human_approval_above_bytes",
+                        minimum=0,
+                    ),
+                    "require_human_approval_above_files": _require_nullable_safe_int(
+                        pol["require_human_approval_above_files"],
+                        f"{pol_label}.require_human_approval_above_files",
+                        minimum=0,
+                    ),
+                }
+
         elif is_v2 and ev_type == "OS_SUPERVISOR_OBSERVATION":
             if "observation_kind" in payload:
                 obs_kind = _require_non_empty_str(
@@ -1908,6 +1998,57 @@ def validate_phase_c(
                     _require_hex64(
                         payload["expected_post_tree_sha256"], f"{p_label}.expected_post_tree_sha256"
                     )
+                    if is_v3:
+                        for req_k in (
+                            "review_decision",
+                            "review_policy_source",
+                            "staged_diff_sha256",
+                            "review_timestamp_utc",
+                            "staged_modified_files_count",
+                            "staged_modified_bytes",
+                        ):
+                            if req_k not in payload:
+                                raise VerificationError(
+                                    EXIT_SCHEMA_ERROR,
+                                    f"{p_label}: Missing required v0.3 pre_commit_overlay_staged field {req_k!r}",
+                                )
+                        rev_dec = _require_enum(
+                            payload["review_decision"],
+                            REVIEW_DECISIONS,
+                            f"{p_label}.review_decision",
+                        )
+                        rev_src = _require_enum(
+                            payload["review_policy_source"],
+                            REVIEW_POLICY_SOURCES,
+                            f"{p_label}.review_policy_source",
+                        )
+                        # SPEC-REV-005(1): Decision-to-source coupling
+                        if rev_dec in ("HUMAN_APPROVED", "HUMAN_REJECTED"):
+                            if rev_src not in ("DEFAULT_INTERACTIVE", "HOST_GLOBAL_CONFIG"):
+                                raise VerificationError(
+                                    EXIT_SCHEMA_ERROR,
+                                    f"{p_label}: review_decision {rev_dec!r} incompatible with review_policy_source {rev_src!r}",
+                                )
+                        elif rev_dec == "AUTO_COMMIT":
+                            if rev_src not in ("CLI_AUTO_COMMIT", "HOST_GLOBAL_CONFIG"):
+                                raise VerificationError(
+                                    EXIT_SCHEMA_ERROR,
+                                    f"{p_label}: review_decision 'AUTO_COMMIT' incompatible with review_policy_source {rev_src!r}",
+                                )
+                        _require_hex64(payload["staged_diff_sha256"], f"{p_label}.staged_diff_sha256")
+                        _require_rfc3339_utc_timestamp(
+                            payload["review_timestamp_utc"], f"{p_label}.review_timestamp_utc"
+                        )
+                        _require_safe_int(
+                            payload["staged_modified_files_count"],
+                            f"{p_label}.staged_modified_files_count",
+                            minimum=0,
+                        )
+                        _require_safe_int(
+                            payload["staged_modified_bytes"],
+                            f"{p_label}.staged_modified_bytes",
+                            minimum=0,
+                        )
 
         elif ev_type == "LLM_REQUEST_RECORDED":
             _require_v2_payload_keys(
@@ -2409,22 +2550,21 @@ def validate_phase_c(
                     unresolved_unknown_write_seqs.append(idx)
 
         elif ev_type == "WORKSPACE_COMMIT_ATTESTED":
-            _require_v2_payload_keys(
-                payload,
-                p_label,
-                {
-                    "record_kind",
-                    "scope_id",
-                    "verified_staged_seq",
-                    "verified_staged_record_hash",
-                    "lowerdir_pre_tree_sha256",
-                    "upperdir_diff_sha256",
-                    "expected_post_tree_sha256",
-                    "write_summary",
-                    "protected_paths_violated",
-                    "attested_at_unix_ms",
-                },
-            )
+            att_req_keys = {
+                "record_kind",
+                "scope_id",
+                "verified_staged_seq",
+                "verified_staged_record_hash",
+                "lowerdir_pre_tree_sha256",
+                "upperdir_diff_sha256",
+                "expected_post_tree_sha256",
+                "write_summary",
+                "protected_paths_violated",
+                "attested_at_unix_ms",
+            }
+            if is_v3:
+                att_req_keys |= {"staged_diff_sha256", "verified_review_decision"}
+            _require_v2_payload_keys(payload, p_label, att_req_keys)
             _require_const(
                 payload["record_kind"], "workspace_commit_attestation", f"{p_label}.record_kind"
             )
@@ -2444,6 +2584,17 @@ def validate_phase_c(
             exp_post_tree = _require_hex64(
                 payload["expected_post_tree_sha256"], f"{p_label}.expected_post_tree_sha256"
             )
+            att_staged_diff: str | None = None
+            att_verified_dec: str | None = None
+            if is_v3:
+                att_staged_diff = _require_hex64(
+                    payload["staged_diff_sha256"], f"{p_label}.staged_diff_sha256"
+                )
+                att_verified_dec = _require_enum(
+                    payload["verified_review_decision"],
+                    VERIFIED_REVIEW_DECISIONS,
+                    f"{p_label}.verified_review_decision",
+                )
             ws = _require_write_summary(payload["write_summary"], f"{p_label}.write_summary")
             protected_violated = _require_bool(
                 payload["protected_paths_violated"], f"{p_label}.protected_paths_violated"
@@ -2452,7 +2603,7 @@ def validate_phase_c(
                 payload["attested_at_unix_ms"], f"{p_label}.attested_at_unix_ms", minimum=0
             )
 
-            # Cross-record invariants (ACDCR-SPEC-12 SPEC-C2-006)
+            # Cross-record invariants (ACDCR-SPEC-12 SPEC-C2-006 & ACDCR-SPEC-13 SPEC-REV-005)
             if not (0 <= staged_seq < idx):
                 raise VerificationError(
                     EXIT_SCHEMA_ERROR,
@@ -2499,6 +2650,44 @@ def validate_phase_c(
                     EXIT_SCHEMA_ERROR,
                     f"{p_label}: verified_staged_record_hash does not match events[{staged_seq}].record_hash",
                 )
+            if is_v3:
+                s_dec = staged_p.get("review_decision")
+                s_diff = staged_p.get("staged_diff_sha256")
+                s_files = staged_p.get("staged_modified_files_count")
+                s_bytes = staged_p.get("staged_modified_bytes")
+                if s_dec == "HUMAN_REJECTED":
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: WORKSPACE_COMMIT_ATTESTED prohibited after HUMAN_REJECTED review_decision",
+                    )
+                if att_staged_diff != s_diff:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: staged_diff_sha256 mismatch with referenced pre_commit_overlay_staged",
+                    )
+                if att_verified_dec != s_dec:
+                    raise VerificationError(
+                        EXIT_SCHEMA_ERROR,
+                        f"{p_label}: verified_review_decision ({att_verified_dec!r}) != staged review_decision ({s_dec!r})",
+                    )
+                if s_dec == "AUTO_COMMIT" and active_commit_review_policy is not None:
+                    if not active_commit_review_policy["allow_auto_commit"]:
+                        raise VerificationError(
+                            EXIT_SCHEMA_ERROR,
+                            f"{p_label}: AUTO_COMMIT prohibited by commit_review_policy.allow_auto_commit == false",
+                        )
+                    max_files = active_commit_review_policy["require_human_approval_above_files"]
+                    if max_files is not None and s_files > max_files:
+                        raise VerificationError(
+                            EXIT_SCHEMA_ERROR,
+                            f"{p_label}: AUTO_COMMIT staged_modified_files_count ({s_files}) > require_human_approval_above_files ({max_files})",
+                        )
+                    max_bytes = active_commit_review_policy["require_human_approval_above_bytes"]
+                    if max_bytes is not None and s_bytes > max_bytes:
+                        raise VerificationError(
+                            EXIT_SCHEMA_ERROR,
+                            f"{p_label}: AUTO_COMMIT staged_modified_bytes ({s_bytes}) > require_human_approval_above_bytes ({max_bytes})",
+                        )
             if ws["unknown"] != 0:
                 raise VerificationError(
                     EXIT_SCHEMA_ERROR,
@@ -2592,6 +2781,25 @@ def validate_phase_c(
                         EXIT_SCHEMA_ERROR,
                         f"{p_label}: ATOMIC_DISCARD requires lowerdir_pre_tree_sha256 == lowerdir_post_tree_sha256",
                     )
+                if is_v3 and staged_obs_seq is not None:
+                    if not (0 <= staged_obs_seq < idx):
+                        raise VerificationError(
+                            EXIT_SCHEMA_ERROR,
+                            f"{p_label}.staged_obs_seq ({staged_obs_seq}) must satisfy 0 <= staged_obs_seq < {idx}",
+                        )
+                    s_rec = events[staged_obs_seq]
+                    s_p = s_rec["payload"]
+                    if (
+                        s_rec["event_type"] != "OS_SUPERVISOR_OBSERVATION"
+                        or s_p.get("observation_kind") != "pre_commit_overlay_staged"
+                        or s_p.get("scope_id") != scope_id
+                        or s_p.get("lowerdir_pre_tree_sha256") != pre_tree
+                        or s_p.get("upperdir_diff_sha256") != upper_diff
+                    ):
+                        raise VerificationError(
+                            EXIT_SCHEMA_ERROR,
+                            f"{p_label}.staged_obs_seq ({staged_obs_seq}) does not match OS_SUPERVISOR_OBSERVATION(pre_commit_overlay_staged) bindings",
+                        )
             else:  # VERIFIED_COMMIT
                 if current_containment_state in ("HELD", "FROZEN", "SNAPSHOTTED", "TORN_DOWN"):
                     raise VerificationError(
@@ -2648,6 +2856,18 @@ def validate_phase_c(
                         EXIT_SCHEMA_ERROR,
                         f"{p_label}: lowerdir_post_tree_sha256 != WORKSPACE_COMMIT_ATTESTED.expected_post_tree_sha256",
                     )
+                if is_v3:
+                    s_p = events[staged_obs_seq]["payload"]
+                    if s_p.get("review_decision") == "HUMAN_REJECTED":
+                        raise VerificationError(
+                            EXIT_SCHEMA_ERROR,
+                            f"{p_label}: VERIFIED_COMMIT prohibited after HUMAN_REJECTED review_decision",
+                        )
+                    if att_p.get("staged_diff_sha256") != s_p.get("staged_diff_sha256"):
+                        raise VerificationError(
+                            EXIT_SCHEMA_ERROR,
+                            f"{p_label}: VERIFIED_COMMIT staged_diff_sha256 mismatch between staged observation and commit attestation",
+                        )
                 finalized_commit_attestation_seqs.add(commit_att_seq)
 
             latest_workspace_disposition = payload
@@ -2726,7 +2946,7 @@ def validate_phase_d(manifest: dict[str, Any], events: list[dict[str, Any]]) -> 
             "events.jcs.ndjson must contain at least one EvidenceRecord",
         )
 
-    is_v2 = manifest["spec_version"] == SPEC_VERSION_V2
+    is_v2 = manifest["spec_version"] in (SPEC_VERSION_V2, SPEC_VERSION_V3)
     expected_run_id = manifest["run_id"]
     expected_session_id = manifest.get("session_id")
     expected_slot_id = manifest.get("slot_id")
@@ -2892,7 +3112,7 @@ def validate_phase_f(
     verified_blobs: dict[str, tuple[int, str]] | None = None,
 ) -> None:
     """Execute Phase F — External Anchor, Recovery & Offline Blob Binding (Exit 14)."""
-    is_v2 = manifest["spec_version"] == SPEC_VERSION_V2
+    is_v2 = manifest["spec_version"] in (SPEC_VERSION_V2, SPEC_VERSION_V3)
     blobs_map = verified_blobs if verified_blobs is not None else {}
 
     if anchor["bundle_id"] != manifest["bundle_id"]:
@@ -3279,7 +3499,7 @@ def verify_cli_pipeline(argv: list[str]) -> tuple[int, dict[str, Any]]:
 
     parser = _CleanRoomArgumentParser(
         prog="acdcr-verify",
-        description="ACDCR v0.1-draft+a2 & v0.2-draft offline evidence bundle verifier",
+        description="ACDCR v0.1-draft+a2, v0.2-draft & v0.3-draft offline evidence bundle verifier",
         allow_abbrev=False,
     )
     parser.add_argument("--bundle", required=True, help="Path to evidence bundle directory")

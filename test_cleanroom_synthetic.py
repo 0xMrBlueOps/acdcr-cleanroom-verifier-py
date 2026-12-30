@@ -845,7 +845,7 @@ class TestV2SyntheticAndEphemeralBlobs(unittest.TestCase):
 
 
 class TestOfficialConformanceSuite(unittest.TestCase):
-    """Runs official `acdcr-spec/conformance/v0.1` (72), `v0.2` (33), and `tree_hash_vectors` (5)."""
+    """Runs official `acdcr-spec/conformance/v0.1` (72), `v0.2` (33), `v0.3` (8), and `tree_hash_vectors` (5)."""
 
     def test_conformance_v01_all_72_vectors(self) -> None:
         spec_dir = _locate_spec_dir()
@@ -1001,6 +1001,142 @@ class TestOfficialConformanceSuite(unittest.TestCase):
                     ["--bundle", str(b_orig), "--trust-store", str(b_orig / "trust_store.jcs.json"), "--json"]
                 )
             self.assertEqual(cm_orig.exception.exit_code, verifier.EXIT_SCHEMA_ERROR)
+
+    def test_conformance_v03_all_8_vectors(self) -> None:
+        spec_dir = _locate_spec_dir()
+        base = spec_dir / "conformance" / "v0.3"
+        manifest_path = base / "vectors_manifest.json"
+        if not manifest_path.is_file():
+            self.fail(f"Missing v0.3 conformance manifest at {manifest_path}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        vectors = manifest["vectors"]
+        self.assertEqual(len(vectors), 8)
+
+        for vec in vectors:
+            vec_id = vec["vector_id"]
+            bdir = str(base / vec["bundle_relpath"])
+            ts = str(base / vec["trust_store_relpath"])
+            with self.subTest(vector_id=vec_id):
+                try:
+                    code, summary = verifier.verify_cli_pipeline(
+                        ["--bundle", bdir, "--trust-store", ts, "--json"]
+                    )
+                    valid = summary["status"] == "VALID"
+                    reason = "VALID"
+                except verifier.VerificationError as exc:
+                    code = exc.exit_code
+                    valid = False
+                    reason = f"{exc.error_code}: {exc.reason}"
+                self.assertEqual(
+                    code,
+                    vec["expected_exit_code"],
+                    f"v0.3 {vec_id}: expected exit {vec['expected_exit_code']}, got {code} ({reason})",
+                )
+                self.assertEqual(valid, vec["expected_valid"], f"v0.3 {vec_id}: valid flag mismatch")
+
+    def test_v03_rfc3339_coupling_and_policy_thresholds(self) -> None:
+        import shutil
+
+        # 1. Direct RFC 3339 UTC timestamp validation edge cases
+        self.assertEqual(
+            verifier._require_rfc3339_utc_timestamp("2024-02-29T00:00:00Z", "ts"),
+            "2024-02-29T00:00:00Z",
+        )
+        self.assertEqual(
+            verifier._require_rfc3339_utc_timestamp("2026-12-28T23:59:59.999Z", "ts"),
+            "2026-12-28T23:59:59.999Z",
+        )
+        for bad_ts in (
+            "2026-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-00-01T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-12-28T24:00:00Z",
+            "2026-12-28T18:60:00Z",
+            "2026-12-28T18:00:60Z",
+            "2026-12-28T18:00:00+00:00",
+            "2026-12-28T18:00:00Z\n",
+            "0000-01-01T00:00:00Z",
+        ):
+            with self.subTest(bad_ts=bad_ts):
+                with self.assertRaises(verifier.VerificationError) as cm:
+                    verifier._require_rfc3339_utc_timestamp(bad_ts, "ts")
+                self.assertEqual(cm.exception.exit_code, verifier.EXIT_SCHEMA_ERROR)
+
+        # 2. Bundle-level negative checks on cloned v0.3 positive vectors
+        spec_dir = _locate_spec_dir()
+        v3_bundles = spec_dir / "conformance" / "v0.3" / "bundles"
+
+        def run_mutated(src_name: str, mutator: Any) -> int:
+            with tempfile.TemporaryDirectory(prefix="acdcr_py_v03_neg_") as td:
+                dst = Path(td) / "b"
+                shutil.copytree(v3_bundles / src_name, dst)
+                ev_lines = (dst / "events.jcs.ndjson").read_text(encoding="utf-8").splitlines()
+                new_lines = []
+                for line in ev_lines:
+                    rec = json.loads(line)
+                    mutator(rec)
+                    new_lines.append(
+                        json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                    )
+                (dst / "events.jcs.ndjson").write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+                try:
+                    code, _ = verifier.verify_cli_pipeline(
+                        ["--bundle", str(dst), "--trust-store", str(dst / "trust_store.jcs.json"), "--json"]
+                    )
+                    return code
+                except verifier.VerificationError as exc:
+                    return exc.exit_code
+
+        # Decision/source coupling mismatch: HUMAN_APPROVED + CLI_AUTO_COMMIT
+        def _human_cli(rec: dict[str, Any]) -> None:
+            if rec.get("event_type") == "OS_SUPERVISOR_OBSERVATION":
+                rec["payload"]["review_policy_source"] = "CLI_AUTO_COMMIT"
+
+        self.assertEqual(
+            run_mutated("pos-v3-01-human-approved-verified-commit", _human_cli),
+            verifier.EXIT_SCHEMA_ERROR,
+        )
+
+        # Decision/source coupling mismatch: AUTO_COMMIT + DEFAULT_INTERACTIVE
+        def _auto_interactive(rec: dict[str, Any]) -> None:
+            if rec.get("event_type") == "OS_SUPERVISOR_OBSERVATION":
+                rec["payload"]["review_policy_source"] = "DEFAULT_INTERACTIVE"
+
+        self.assertEqual(
+            run_mutated("pos-v3-02-auto-commit-within-policy-thresholds", _auto_interactive),
+            verifier.EXIT_SCHEMA_ERROR,
+        )
+
+        # allow_auto_commit: false rejects AUTO_COMMIT
+        def _disable_auto(rec: dict[str, Any]) -> None:
+            if rec.get("event_type") == "CAPABILITY_CONTRACT_BOUND":
+                rec["payload"]["commit_review_policy"]["allow_auto_commit"] = False
+
+        self.assertEqual(
+            run_mutated("pos-v3-02-auto-commit-within-policy-thresholds", _disable_auto),
+            verifier.EXIT_SCHEMA_ERROR,
+        )
+
+        # require_human_approval_above_files exceeded rejects AUTO_COMMIT
+        def _exceed_files(rec: dict[str, Any]) -> None:
+            if rec.get("event_type") == "OS_SUPERVISOR_OBSERVATION":
+                rec["payload"]["staged_modified_files_count"] = 6
+
+        self.assertEqual(
+            run_mutated("pos-v3-02-auto-commit-within-policy-thresholds", _exceed_files),
+            verifier.EXIT_SCHEMA_ERROR,
+        )
+
+        # Unknown field inside commit_review_policy rejected (additionalProperties: false)
+        def _extra_policy_field(rec: dict[str, Any]) -> None:
+            if rec.get("event_type") == "CAPABILITY_CONTRACT_BOUND":
+                rec["payload"]["commit_review_policy"]["unexpected_flag"] = True
+
+        self.assertEqual(
+            run_mutated("pos-v3-02-auto-commit-within-policy-thresholds", _extra_policy_field),
+            verifier.EXIT_SCHEMA_ERROR,
+        )
 
 
 if __name__ == "__main__":
